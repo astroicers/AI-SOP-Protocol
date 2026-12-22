@@ -34,7 +34,8 @@ must_deny(){ # $1=label $2=command(無測試痕跡)
   denied "$out" && pass "擋:$1" || fail "漏擋:$1 —— $2"
 }
 must_allow(){ # $1=label $2=command(無測試痕跡;不是 commit,不該擋)
-  no_ship; local out; out=$(run_hook "$2")
+  no_ship; local out rc; out=$(run_hook "$2"); rc=$?
+  if [ "$rc" -ne 0 ]; then fail "hook 非零退出($rc):$1 —— $2"; return; fi   # hook 當掉不算放行
   denied "$out" && fail "誤擋:$1 —— $2" || pass "放行:$1"
 }
 
@@ -69,6 +70,25 @@ must_deny "git --no-pager commit"       'git --no-pager commit -m x'
 must_deny "git --git-dir=… commit"      'git --git-dir=/tmp/x/.git commit -m x'
 must_deny "前綴加 git 全域選項"         'X=1 git -c a=b commit -m x'
 
+echo ""; echo "── A2. 子命令後面黏著別的字元(修前的 regex 是前綴比對,這些本來就會擋;不得退步) ──"
+must_deny "commit 緊接輸出重導"          'git commit>/tmp/ship-gate-probe.log -m x'
+must_deny "commit 緊接附加重導"          'git commit>>ship-gate-probe.log -m x'
+must_deny "commit 緊接輸入重導"          'git commit</dev/null -m x'
+must_deny "commit 緊接 fd 重導"          'git commit>&2 -m x'
+must_deny "commit 後面黏空的雙引號"      'git commit"" -m x'
+must_deny "commit 後面黏空的單引號"      "git commit'' -m x"
+must_deny "commit 後面黏變數展開"        'git commit$EMPTY -m x'
+must_deny "commit 後面是反斜線接換行"    $'git commit\\\n -m x'
+must_deny "引號包住的 git"               '"git" commit -m x'
+must_deny "引號包住的 commit"            'git "commit" -m x'
+must_deny "反斜線打斷的 git"             'g\it commit -m x'
+must_deny "+= 形式的賦值前綴"            'A+=1 git commit -m x'
+must_deny "逃生口段之後的第二段黏著重導 → 仍擋" 'ASP_SHIP_OK=1 git commit -m a && git commit>/tmp/ship-gate-probe.log -m b'
+must_deny "最常見的複合形態(分段不得依賴 sed 的換行行為)" 'git add . && git commit -m x'
+must_deny "|| 之後"                      'false || git commit -m x'
+must_deny "管線之後"                     'echo y | git commit -m x'
+must_deny "背景符號之後"                 'sleep 0 & git commit -m x'
+
 echo ""; echo "── B. 不是 commit 的指令 → 不得誤擋 ──"
 must_allow "賦值前綴 + git status"       'X=1 git status'
 must_allow "git -C d log"                'git -C /tmp/x log --oneline'
@@ -82,6 +102,9 @@ must_allow "設定別名"                    'git config alias.c commit'
 must_allow "sudo 跑別的東西"             'sudo apt-get install git'
 must_allow "env 只印環境"                'env'
 must_allow "純賦值"                      'X=1'
+must_allow "command -v 是查詢,不是執行"  'command -v git commit'
+must_allow "committed 不是 commit"       'git committed'
+must_allow "commit_x 不是 commit"        'git commit_x'
 
 echo ""; echo "── C. 逃生口 ASP_SHIP_OK=1 寫在指令前綴 → 放行,而且留 bypass 紀錄 ──"
 no_ship; OUT=$(run_hook 'ASP_SHIP_OK=1 git commit -m x')
@@ -95,6 +118,10 @@ metric_has bypass && pass "env 形的逃生口留下 bypass 紀錄" || fail "env
 no_ship; OUT=$(run_hook 'X=1 ASP_SHIP_OK=1 git commit -m x')
 denied "$OUT" && fail "多個賦值中的逃生口被擋" || pass "多個賦值中的逃生口放行"
 metric_has bypass && pass "多個賦值中的逃生口留下 bypass 紀錄" || fail "多個賦值中的逃生口沒有留 bypass 紀錄"
+
+no_ship; OUT=$(run_hook 'ASP_SHIP_OK=1 git commit -m a && ASP_SHIP_OK=1 git commit -m b')
+denied "$OUT" && fail "兩段都帶逃生口卻被擋" || pass "兩段都帶逃生口 → 放行"
+metric_has bypass && pass "兩段都帶逃生口留下 bypass 紀錄" || fail "兩段都帶逃生口沒有留 bypass 紀錄"
 
 must_deny "ASP_SHIP_OK=0 不是逃生口"               'ASP_SHIP_OK=0 git commit -m x'
 must_deny "ASP_SHIP_OK=1 掛在別的指令上不算"       'ASP_SHIP_OK=1 git status; git commit -m x'
@@ -112,6 +139,13 @@ must_allow "bash -c 包起來(已知缺口)"   "bash -c 'git commit -m x'"
 must_allow "xargs(已知缺口)"            'echo -m x | xargs git commit'
 must_allow "eval(已知缺口)"             'eval "git commit -m x"'
 must_allow "指令替換 \$(…)(已知缺口)"     'echo "$(git commit -m x)"'
+must_allow "if … then(已知缺口:shell 關鍵字開頭的段)" 'if true; then git commit -m x; fi'
+must_allow "for … do(已知缺口)"          'for i in 1; do git commit -m x; done'
+must_allow "while … do(已知缺口)"        'while false; do git commit -m x; done'
+must_allow "nice(已知缺口:未列入的包裝字)" 'nice git commit -m x'
+must_allow "timeout(已知缺口)"           'timeout 30 git commit -m x'
+must_allow "別名當子命令(已知缺口)"      'git -c alias.x=commit x -m m'
+must_allow "賦值的值含指令替換與空白(已知缺口)" 'X=$(echo a b) git commit -m x'
 
 echo ""
 echo "════════════════════════════════"

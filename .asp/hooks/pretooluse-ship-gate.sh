@@ -28,8 +28,16 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) 
 #   - git 可寫成路徑（/usr/bin/git）；git 與子命令之間的全域選項（-C <dir>、-c <k=v>、--no-pager…）跳過
 # 修前只有一條 regex，要求 git 在行首或 ;&| 之後：`X=1 git commit`、`sudo git commit`、
 # `git -C d commit` 一律不攔，commit 閘根本沒跑。做法參考 asp-ng 上游 git-guard 的包裝前綴剝離。
-# 仍然不攔的（已知缺口，tests/test_ship_gate_prefix.sh E 段釘住現況）：`sh -c "…"`、`bash -c '…'`、
-# `xargs git commit`、`eval "…"`——指令藏在另一層字串或由別的程式組出來。
+# 仍然不攔的（已知缺口，**非窮舉**；tests/test_ship_gate_prefix.sh E 段釘住現況）：
+#   - 指令藏在另一層字串或由別的程式組出來：`sh -c "…"`、`bash -c '…'`、`eval "…"`、`xargs git commit`、`$(…)`
+#   - shell 關鍵字開頭的段：`if …; then git commit …; fi`、`for … do`、`while … do`（then/do/else 沒有剝）
+#   - 沒列在上面的包裝字：`nice`、`timeout`、`stdbuf`、`ionice`、`rtk proxy` / `rtk run` 等
+#   - 別名當子命令（`git -c alias.x=commit x`）、賦值的值含空白的指令替換（`X=$(echo a b) git commit`）
+#   - `git` 與子命令被反斜線接換行拆成兩行
+# 會**多攔**的（切段不解析引號與 heredoc）：多行字串或 heredoc 裡，某一行（含有縮排的行）以
+# `git commit` 開頭時會被當成一段 commit——寫文件、`gh pr create --body`、多行 commit 訊息都可能碰到；
+# 只在沒有新鮮測試痕跡時發作。訊息內文有這種行時，前綴的逃生口也會因「不是每一段都帶」而不成立，
+# 改用環境變數形式（在 hook 行程的環境設 ASP_SHIP_OK=1）或先跑測試留痕。
 #
 # 逃生口寫在指令前綴（`ASP_SHIP_OK=1 git commit …`）時，那個賦值在指令字串裡、不在本 hook 的環境裡。
 # 修前它是靠上面那條 regex 漏接而放行的，不留 bypass 紀錄；現在由這裡認出來，交給下方的逃生口段留痕。
@@ -38,7 +46,8 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) 
 _SQ="'"; _DQ='"'
 _QWORD="(${_SQ}[^${_SQ}]*${_SQ}|${_DQ}[^${_DQ}]*${_DQ}|[^[:space:]${_SQ}${_DQ}])"
 _WORD_RE="^(${_QWORD}+)([[:space:]]+(.*))?\$"
-_ASSIGN_RE="^([A-Za-z_][A-Za-z0-9_]*)=(${_QWORD}*)([[:space:]]+(.*))?\$"
+_ASSIGN_RE="^([A-Za-z_][A-Za-z0-9_]*)\\+?=(${_QWORD}*)([[:space:]]+(.*))?\$"
+_COMMIT_RE="^commit([^[:alnum:]_-].*)?\$"     # regex 一律經變數(bash 3.2 對行內 regex 字面值的引號規則不同)
 _W=""; _REST=""
 _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=其餘；空字串回 1
   local s="$1"
@@ -48,10 +57,12 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
 }
 _SEG_OK=0
 _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
-  local s="$1" v guard=0
+  local s="$1" v guard=0 w
   _SEG_OK=0
-  while [ "$guard" -lt 64 ]; do
+  while :; do
     guard=$((guard+1))
+    # 前綴剝了 64 輪還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
+    if [ "$guard" -gt 64 ]; then _SEG_OK=0; return 0; fi
     s="${s#"${s%%[![:space:]]*}"}"
     case "$s" in '('*|'{'*|'!'*) s="${s:1}"; continue ;; esac
     if [[ "$s" =~ $_ASSIGN_RE ]]; then
@@ -84,16 +95,22 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
         done
         continue ;;
       rtk|command|nohup|time|exec|builtin)
-        s="$_REST"
+        w="$_W"; s="$_REST"
         while _pop_word "$s"; do
-          case "$_W" in -*) s="$_REST" ;; *) break ;; esac
+          case "$_W" in
+            -v|-V) [ "$w" = "command" ] && return 1; s="$_REST" ;;   # `command -v git …` 是查詢，不執行
+            -*) s="$_REST" ;;
+            *) break ;;
+          esac
         done
         continue ;;
     esac
     break
   done
   _pop_word "$s" || return 1
-  [ "${_W##*/}" = "git" ] || return 1
+  # 比對前把引號與反斜線拿掉：`"git" commit`、`g\it commit` 在 shell 眼裡都是 git commit
+  w="${_W//[\"\'\\]/}"
+  [ "${w##*/}" = "git" ] || return 1
   s="$_REST"
   while _pop_word "$s"; do
     case "$_W" in
@@ -102,16 +119,23 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       *) break ;;
     esac
   done
-  _W="${_W%%[\)\}]*}"          # `(git commit)`：子命令後面黏著的群組收尾不算在名字裡
-  [ "$_W" = "commit" ]
+  # 子命令以**前綴**判定（與修前的 regex 同一個方向，寧可多攔）：`commit` 後面只要不是
+  # 會讓它變成另一個子命令名的字元（英數、_、-）就算 commit。於是 `commit>log`、`commit</dev/null`、
+  # `commit""`、`commit$X`、`commit)`、`commit\` 都算；`commit-tree`、`commit-graph`、`committed` 不算。
+  # 這裡不能用全等比對——那會讓上面這些形態整段放行（#128 複審 F1：相對修前是退步）。
+  w="${_W//[\"\'\\]/}"
+  [[ "$w" =~ $_COMMIT_RE ]]
 }
+# 分段用 bash 自己的字串取代，不經 sed：`sed 's/…/\n/'` 把替換字串裡的 \n 當換行是 GNU 的行為，
+# BSD sed（macOS）不保證；那裡若不換行，`git add . && git commit` 會被當成一段而放行。
+_NL=$'\n'
 _COMMIT_SEGS=0; _OK_SEGS=0
 while IFS= read -r _seg; do
   if _segment_is_commit "$_seg"; then
     _COMMIT_SEGS=$((_COMMIT_SEGS+1))
     [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
   fi
-done <<<"$(printf '%s\n' "$COMMAND" | sed -E 's/(\|\||&&|[;&|])/\n/g')"
+done <<<"${COMMAND//[;&|]/$_NL}"
 [ "$_COMMIT_SEGS" -gt 0 ] || exit 0
 _PREFIX_SHIP_OK=0
 [ "$_OK_SEGS" -eq "$_COMMIT_SEGS" ] && _PREFIX_SHIP_OK=1
