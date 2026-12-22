@@ -91,27 +91,43 @@ must_deny "黏著的字以跳脫的引號開頭"         'git commit>\"x -m y'
 must_deny "黏著的字含帶分號的指令替換"       'git commit"$(true;)" -m x'
 must_deny "黏著的引號跨行"                   $'git commit>"a\nb" -m x'
 must_deny "逃生口段之後的第二段黏著含分隔符的引號 → 仍擋" 'ASP_SHIP_OK=1 git commit -m a && git commit>"a;b" -m b'
+must_deny "退回切字發生在包裝字的引數上(其餘的字仍要接著判)" 'sudo -u "a\"b" git commit -m x'
+must_deny "退回切字發生在 git 選項的引數上(含 glob 字元與反斜線)" 'git -c a[\"b commit -m x'
 must_deny "最常見的複合形態(分段不得依賴 sed 的換行行為)" 'git add . && git commit -m x'
 must_deny "|| 之後"                      'false || git commit -m x'
 must_deny "管線之後"                     'echo y | git commit -m x'
 must_deny "背景符號之後"                 'sleep 0 & git commit -m x'
+
+echo ""; echo "── A3. 名字以 commit 開頭的子命令,一律照修前一樣擋(本 PR 對修前不做任何放寬) ──"
+# 修前的 regex 是 `git[[:space:]]+commit` 的前綴比對,下面這些本來就會擋。其中 commit-tree 真的會
+# 建立 commit 物件(配 update-ref 即可不經 pre-commit hook 推進分支);名字以 commit 開頭的自訂別名
+# (alias.commit-all = commit -a)在真的 git 上就是 commit。commit-graph、committed 不會產生 commit,
+# 擋它們是多攔——修前就是如此,維持不變。
+must_deny "commit-tree(會建立 commit 物件)"       'git commit-tree abc123 -m x'
+must_deny "commit-tree 接在 && 之後"              'true && git commit-tree abc -m x'
+must_deny "commit-tree 接在管線之後"              'echo msg | git commit-tree abc -p HEAD'
+must_deny "名字以 commit 開頭的別名"              'git commit-all -m x'
+must_deny "名字以 commit 開頭、沒有連字號的別名"  'git commitall -m x'
+must_deny "commit-graph(修前就擋,維持)"         'git commit-graph write'
+must_deny "committed(修前就擋,維持)"            'git committed'
+must_deny "commit_x(修前就擋,維持)"             'git commit_x'
+must_deny "前綴形態的 commit-tree"                'X=1 git commit-tree abc -m x'
+must_deny "git -C 形態的 commit-tree"             'git -C d commit-tree abc -m x'
 
 echo ""; echo "── B. 不是 commit 的指令 → 不得誤擋 ──"
 must_allow "賦值前綴 + git status"       'X=1 git status'
 must_allow "git -C d log"                'git -C /tmp/x log --oneline'
 must_allow "echo 的引數裡有 git commit"  'echo git commit'
 must_allow "rebase --continue"           'GIT_EDITOR=true git rebase --continue'
-must_allow "commit-tree 不是 commit"     'git commit-tree abc123'
-must_allow "commit-graph 不是 commit"    'git commit-graph write'
 must_allow "字串內的 git commit"         'git log --grep="git commit"'
 must_allow "名字像 git 的別的指令"       'mygit commit -m x'
 must_allow "設定別名"                    'git config alias.c commit'
 must_allow "sudo 跑別的東西"             'sudo apt-get install git'
 must_allow "env 只印環境"                'env'
 must_allow "純賦值"                      'X=1'
+must_allow "子命令只是含 commit 字樣(不在開頭)" 'git recommit -m x'
+must_allow "子命令是別的字,引數才是 commit"       'git show commit'
 must_allow "command -v 是查詢,不是執行"  'command -v git commit'
-must_allow "committed 不是 commit"       'git committed'
-must_allow "commit_x 不是 commit"        'git commit_x'
 
 echo ""; echo "── C. 逃生口 ASP_SHIP_OK=1 寫在指令前綴 → 放行,而且留 bypass 紀錄 ──"
 no_ship; OUT=$(run_hook 'ASP_SHIP_OK=1 git commit -m x')

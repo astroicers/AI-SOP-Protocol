@@ -48,7 +48,7 @@ _SQ="'"; _DQ='"'
 _QWORD="(${_SQ}[^${_SQ}]*${_SQ}|${_DQ}[^${_DQ}]*${_DQ}|[^[:space:]${_SQ}${_DQ}])"
 _WORD_RE="^(${_QWORD}+)([[:space:]]+(.*))?\$"
 _ASSIGN_RE="^([A-Za-z_][A-Za-z0-9_]*)\\+?=(${_QWORD}*)([[:space:]]+(.*))?\$"
-_COMMIT_RE="^commit([^[:alnum:]_-].*)?\$"     # regex 一律經變數(bash 3.2 對行內 regex 字面值的引號規則不同)
+_COMMIT_RE="^commit"     # 純前綴,與修前的 regex 相同;regex 一律經變數(bash 3.2 對行內 regex 字面值的引號規則不同)
 _W=""; _REST=""
 _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=其餘；空字串回 1
   local s="$1"
@@ -127,13 +127,14 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       *) break ;;
     esac
   done
-  # 子命令以**前綴**判定（與修前的 regex 同一個方向，寧可多攔）：`commit` 後面只要不是
-  # 會讓它變成另一個子命令名的字元（英數、_、-）就算 commit。於是 `commit>log`、`commit</dev/null`、
-  # `commit""`、`commit$X`、`commit)`、`commit\` 都算；`commit-tree`、`commit-graph`、`committed` 不算。
-  # 這裡不能用全等比對——那會讓上面這些形態整段放行（#128 複審 F1：相對修前是退步）。
+  # 子命令以**純前綴**判定：去掉引號與反斜線後，只要以 `commit` 開頭就算——與修前的 regex
+  # （`git[[:space:]]+commit`）完全同一個判準，所以這一處對修前沒有任何放寬。
+  #   - `commit>log`、`commit</dev/null`、`commit""`、`commit$X`、`commit)`、`commit\`：黏著字元的 commit。
+  #   - `commit-tree`：會建立 commit 物件，配 `update-ref` 即可不經 pre-commit hook 推進分支。
+  #   - 名字以 commit 開頭的自訂別名（`alias.commit-all = commit -a`）：在真的 git 上就是 commit。
+  #   - `commit-graph`、`committed`、`commit_x`：不會產生 commit，擋它們是多攔——修前就擋，維持不變。
+  # 前兩版在這裡各放寬過一次（第 1 版全等比對、第 2 版排除英數與 `-`、`_`），都是複審找到的。
   # 取不出字的情形（引號在本段內不成對）由 _pop_word 退回以空白切字，不會走到空字串。
-  # 「修前會擋的真 commit 現在仍擋」是用差分量的（複審 2500 道隨機指令找出的 15 道退步、
-  # 另加自跑 3000 道），不是證明；差分沒涵蓋的形態不在這個說法裡。
   w="${_W//[\"\'\\]/}"
   [[ "$w" =~ $_COMMIT_RE ]]
 }
