@@ -63,9 +63,15 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
   fi
   _W=""; _REST=""; return 1
 }
+# 內層迴圈(包裝字的選項、git 的全域選項)的圈數上限。每剝一個字都要對剩下的整串跑一次 regex,
+# 沒有上限的話耗時是平方級:`sudo` 接 16000 個選項字要四十幾秒,再長就會撞上 hook 的時限——
+# 而 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限 600 秒;
+# .asp-fact-check.md FC-016)。超過上限就不再剝,這一段當成 commit 處理(fail-closed),
+# 與主迴圈的 64 圈同一個做法。正常指令的選項數離 64 很遠。
+_MAX_OPTS=64
 _SEG_OK=0
 _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
-  local s="$1" v guard=0 w
+  local s="$1" v guard=0 w opts=0
   _SEG_OK=0
   while :; do
     guard=$((guard+1))
@@ -84,7 +90,9 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
     case "$_W" in
       env)
         s="$_REST"
+        opts=0
         while _pop_word "$s"; do
+          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -u|-C|-S|--unset|--chdir|--split-string) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -94,7 +102,9 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
         continue ;;
       sudo)
         s="$_REST"
+        opts=0
         while _pop_word "$s"; do
+          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -u|-g|-h|-p|-C|-D|-R|-T|-U|--user|--group|--host|--prompt|--chdir) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -104,7 +114,9 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
         continue ;;
       rtk|command|nohup|time|exec|builtin)
         w="$_W"; s="$_REST"
+        opts=0
         while _pop_word "$s"; do
+          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -v|-V) [ "$w" = "command" ] && return 1; s="$_REST" ;;   # `command -v git …` 是查詢，不執行
             -*) s="$_REST" ;;
@@ -120,7 +132,9 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
   w="${_W//[\"\'\\]/}"
   [ "${w##*/}" = "git" ] || return 1
   s="$_REST"
+  opts=0
   while _pop_word "$s"; do
+    opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
     case "$_W" in
       -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
       -*) s="$_REST" ;;

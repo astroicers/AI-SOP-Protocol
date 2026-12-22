@@ -156,6 +156,28 @@ fresh_ship; OUT=$(run_hook 'X=1 git commit -m x')
 denied "$OUT" && fail "前綴 + 新鮮痕跡被誤擋" || pass "前綴 + 新鮮痕跡放行"
 metric_has pass && pass "前綴 + 新鮮痕跡記 pass(修前:不留任何紀錄)" || fail "前綴形態沒有記 pass——閘沒跑"
 
+echo ""; echo "── F. 迴圈上限:剝不完就當成 commit(fail-closed),而且不得拖到逾時 ──"
+# Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限 600 秒;.asp-fact-check.md FC-016)。
+# 剝包裝字選項與 git 全域選項的兩個內層迴圈原本沒有圈數上限、耗時平方級:夠長的指令可以把 hook 拖到逾時。
+_rep(){ local i out=""; for ((i=0;i<$2;i++)); do out+="$1 "; done; printf '%s' "$out"; }
+must_deny "包裝字後面接 100 個選項字 + 不是 commit 的指令 → 超過上限即擋" "sudo $(_rep -x 100)git status"
+must_deny "包裝字後面接 100 個選項字 + commit"                          "sudo $(_rep -x 100)git commit -m x"
+must_deny "env 後面接 100 個選項字 + 不是 commit 的指令"                "env $(_rep -i 100)git status"
+must_deny "command 後面接 100 個選項字 + 不是 commit 的指令"            "command $(_rep -p 100)git status"
+must_deny "git 後面接 100 個全域選項 + 不是 commit 的子命令 → 超過上限即擋" "git $(_rep --no-pager 100)status"
+must_deny "git 後面接 100 個全域選項 + commit"                          "git $(_rep --no-pager 100)commit -m x"
+must_deny "git 後面接 100 組帶引數的選項 + 不是 commit 的子命令"        "git $(_rep '-c a=b' 100)status"
+must_allow "上限以內:包裝字後面接 20 個選項字 + 不是 commit 的指令"    "sudo $(_rep -x 20)git status"
+must_allow "上限以內:git 後面接 20 個全域選項 + 不是 commit 的子命令"  "git $(_rep --no-pager 20)status"
+must_deny "上限以內:git 後面接 20 個全域選項 + commit"                 "git $(_rep --no-pager 20)commit -m x"
+
+no_ship; _t0=$(date +%s); OUT=$(run_hook "sudo $(_rep -x 16000)git commit -m x"); _t1=$(date +%s)
+denied "$OUT" && pass "sudo + 16000 個選項字 + commit → 擋" || fail "sudo + 16000 個選項字 + commit 漏擋"
+[ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒;修前約 40 秒以上)" || fail "sudo + 16000 個選項字花了 $((_t1-_t0)) 秒(上限 20)"
+no_ship; _t0=$(date +%s); OUT=$(run_hook "git $(_rep --no-pager 8000)commit -m x"); _t1=$(date +%s)
+denied "$OUT" && pass "git + 8000 個全域選項 + commit → 擋" || fail "git + 8000 個全域選項 + commit 漏擋"
+[ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒;修前約 40 秒)" || fail "git + 8000 個全域選項花了 $((_t1-_t0)) 秒(上限 20)"
+
 echo ""; echo "── E. 已知沒有攔的形態(釘住現況;補上時這幾條會紅,提醒改紀錄) ──"
 must_allow "sh -c 包起來(已知缺口)"     'sh -c "git commit -m x"'
 must_allow "bash -c 包起來(已知缺口)"   "bash -c 'git commit -m x'"
