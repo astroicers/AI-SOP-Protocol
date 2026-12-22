@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pretooluse-ship-gate.sh — PreToolUse commit 閘（SPEC-013 / ADR-020）
 #
-# 攔截「指令位置的 git commit」；若無新鮮測試痕跡（.asp-test-result.json passed
+# 攔截「指令位置的 git commit」（含帶前綴與包裝字的形態，見下方 #127 段）；若無新鮮測試痕跡（.asp-test-result.json passed
 # 且 mtime ≥ .git/index）且未走 escape hatch → 輸出 permissionDecision:deny（FC-002
 # 方式 A）擋下 commit，提示先跑 /asp-ship。把「commit 前跑測試」（asp-ship Step 1，
 # 最高後果步驟）從散文升硬強制（ADR-020 遺忘威脅）。
@@ -19,8 +19,102 @@ INPUT=$(cat 2>/dev/null) || exit 0
 COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) || exit 0
 [ -n "$COMMAND" ] || exit 0
 
-# ── 只攔「指令位置」的 git commit（行首或 ;/&&/| 之後），避免字串內誤判 ──
-grep -qE '(^|[;&|]+[[:space:]]*)git[[:space:]]+commit' <<<"$COMMAND" || exit 0
+# ── 只攔「指令位置」的 git commit，避免字串內誤判 ──
+# 指令以 ; & | 與換行切段（不解析引號——與修前的 regex 同一個粗細，寧可多攔）。每一段先剝掉
+# 「指令位置上、git 之前」的東西，再看剩下的是不是 `git [全域選項…] commit`（issue #127）：
+#   - 群組起頭 `(`、`{`、`!`
+#   - 環境變數賦值 `NAME=value`（值可帶單/雙引號）
+#   - 包裝字：env（含 -i、-u NAME、-C DIR 等選項）、sudo（含選項）、rtk、command、nohup、time、exec、builtin
+#   - git 可寫成路徑（/usr/bin/git）；git 與子命令之間的全域選項（-C <dir>、-c <k=v>、--no-pager…）跳過
+# 修前只有一條 regex，要求 git 在行首或 ;&| 之後：`X=1 git commit`、`sudo git commit`、
+# `git -C d commit` 一律不攔，commit 閘根本沒跑。做法參考 asp-ng 上游 git-guard 的包裝前綴剝離。
+# 仍然不攔的（已知缺口，tests/test_ship_gate_prefix.sh E 段釘住現況）：`sh -c "…"`、`bash -c '…'`、
+# `xargs git commit`、`eval "…"`——指令藏在另一層字串或由別的程式組出來。
+#
+# 逃生口寫在指令前綴（`ASP_SHIP_OK=1 git commit …`）時，那個賦值在指令字串裡、不在本 hook 的環境裡。
+# 修前它是靠上面那條 regex 漏接而放行的，不留 bypass 紀錄；現在由這裡認出來，交給下方的逃生口段留痕。
+# 一道指令裡有多段 commit 時，每一段都要帶 ASP_SHIP_OK=1 才算逃生口。
+# regex 裡的引號用變數帶進去:GNU 的 ERE 把 \' 當成「字串結尾」,不能用反斜線跳脫引號。
+_SQ="'"; _DQ='"'
+_QWORD="(${_SQ}[^${_SQ}]*${_SQ}|${_DQ}[^${_DQ}]*${_DQ}|[^[:space:]${_SQ}${_DQ}])"
+_WORD_RE="^(${_QWORD}+)([[:space:]]+(.*))?\$"
+_ASSIGN_RE="^([A-Za-z_][A-Za-z0-9_]*)=(${_QWORD}*)([[:space:]]+(.*))?\$"
+_W=""; _REST=""
+_pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=其餘；空字串回 1
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  if [[ "$s" =~ $_WORD_RE ]]; then _W="${BASH_REMATCH[1]}"; _REST="${BASH_REMATCH[4]}"; return 0; fi
+  _W=""; _REST=""; return 1
+}
+_SEG_OK=0
+_segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
+  local s="$1" v guard=0
+  _SEG_OK=0
+  while [ "$guard" -lt 64 ]; do
+    guard=$((guard+1))
+    s="${s#"${s%%[![:space:]]*}"}"
+    case "$s" in '('*|'{'*|'!'*) s="${s:1}"; continue ;; esac
+    if [[ "$s" =~ $_ASSIGN_RE ]]; then
+      if [ "${BASH_REMATCH[1]}" = "ASP_SHIP_OK" ]; then
+        v="${BASH_REMATCH[2]}"; v="${v//\"/}"; v="${v//\'/}"
+        if [ "$v" = "1" ]; then _SEG_OK=1; else _SEG_OK=0; fi
+      fi
+      s="${BASH_REMATCH[5]}"; continue
+    fi
+    _pop_word "$s" || return 1
+    case "$_W" in
+      env)
+        s="$_REST"
+        while _pop_word "$s"; do
+          case "$_W" in
+            -u|-C|-S|--unset|--chdir|--split-string) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
+            -*) s="$_REST" ;;
+            *) break ;;
+          esac
+        done
+        continue ;;
+      sudo)
+        s="$_REST"
+        while _pop_word "$s"; do
+          case "$_W" in
+            -u|-g|-h|-p|-C|-D|-R|-T|-U|--user|--group|--host|--prompt|--chdir) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
+            -*) s="$_REST" ;;
+            *) break ;;
+          esac
+        done
+        continue ;;
+      rtk|command|nohup|time|exec|builtin)
+        s="$_REST"
+        while _pop_word "$s"; do
+          case "$_W" in -*) s="$_REST" ;; *) break ;; esac
+        done
+        continue ;;
+    esac
+    break
+  done
+  _pop_word "$s" || return 1
+  [ "${_W##*/}" = "git" ] || return 1
+  s="$_REST"
+  while _pop_word "$s"; do
+    case "$_W" in
+      -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
+      -*) s="$_REST" ;;
+      *) break ;;
+    esac
+  done
+  _W="${_W%%[\)\}]*}"          # `(git commit)`：子命令後面黏著的群組收尾不算在名字裡
+  [ "$_W" = "commit" ]
+}
+_COMMIT_SEGS=0; _OK_SEGS=0
+while IFS= read -r _seg; do
+  if _segment_is_commit "$_seg"; then
+    _COMMIT_SEGS=$((_COMMIT_SEGS+1))
+    [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
+  fi
+done <<<"$(printf '%s\n' "$COMMAND" | sed -E 's/(\|\||&&|[;&|])/\n/g')"
+[ "$_COMMIT_SEGS" -gt 0 ] || exit 0
+_PREFIX_SHIP_OK=0
+[ "$_OK_SEGS" -eq "$_COMMIT_SEGS" ] && _PREFIX_SHIP_OK=1
 
 # ── 解析 commit 實際所在的 git worktree 頂層（#72）──
 # worktree session 下 CLAUDE_PROJECT_DIR 常指向主工作樹 → 檢查錯 repo 的 trace/index
@@ -68,7 +162,8 @@ write_metric(){ # $1=action(pass|block|bypass)
 }
 
 # ── escape hatch：誠實留痕（非無聲跳過） ──
-if [ "${ASP_SHIP_OK:-}" = "1" ]; then
+# 兩個來源都認：本 hook 行程的環境變數，或指令字串前綴的 `ASP_SHIP_OK=1`（見上方，#127）。
+if [ "${ASP_SHIP_OK:-}" = "1" ] || [ "$_PREFIX_SHIP_OK" = "1" ]; then
   write_metric bypass
   exit 0
 fi
