@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0  # 完整歷史(範圍模式的檢查取 base...HEAD 用)
+          fetch-depth: 0  # 完整歷史;本 repo 目前的兩支檢查用不到,留給之後接的範圍模式檢查
           persist-credentials: false  # token 不留在 .git/config(#1018)
-      - name: gate(committed 渲染物,與本地同一份 → 判定一致)
+      - name: gate(committed 渲染物;test-fresh 在 CI 沒有判定對象而略過,只在 commit hook 內判)
         run: bash .asp/gate.sh
