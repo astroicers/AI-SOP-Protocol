@@ -1,0 +1,25 @@
+# asp-gate — 在 CI 跑 asp-ng 的 gate(`.asp/gate.sh`)。
+# 手寫 workflow:job 的步驟取自 `asp render ci --consumer` 的產物(gate job),
+# 沒有採用整份渲染物,因為本 repo 已有自己的 CI workflow(asp-ci.yml)、也不跑 MegaLinter;
+# 本 repo 的 gate 清單沒有 gitleaks(秘密掃描在 asp-ci.yml 的 Secret Scan job),故不裝它。
+# 檢查清單住 asp-gate.yaml → .asp/gate.sh,改清單不必動本檔。
+name: asp-gate
+on:
+  pull_request:
+    branches: [main]
+concurrency:
+  group: asp-gate-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # 完整歷史(範圍模式的檢查取 base...HEAD 用)
+          persist-credentials: false  # token 不留在 .git/config(#1018)
+      - name: gate(committed 渲染物,與本地同一份 → 判定一致)
+        run: bash .asp/gate.sh

@@ -9,6 +9,17 @@ command -v jq >/dev/null 2>&1 || exit 0   # fail-open,與 hook 既有行為一�
 PROJ="${ASP_GATE_PROJ:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 COMMAND="${ASP_GATE_COMMAND:-}"
 
+# 無受檢指令 → 略過(exit 200 = gate 的 skip 契約;與 asp-ng git-guard 同一慣例)。
+# 這支判的是「commit 當下的測試痕跡」:.asp-test-result.json 由 /asp-ship 在本機寫、不入版控,
+# 只有 commit hook(pretooluse-ship-gate.sh)帶著攔截到的指令呼叫時才有判定對象。
+# CI 與手動 `bash .asp/gate.sh` 沒有那個指令,也沒有那份痕跡——判紅只是雜訊,而且會擋住
+# 排在後面的 vendor-verify。hook 一律設 ASP_GATE_COMMAND(值是攔截到的 git commit 指令),
+# 所以 commit 閘的行為不變。
+if [ -z "$COMMAND" ]; then
+  echo "⏭  test-fresh: 無受檢指令(ASP_GATE_COMMAND 未設),略過——只在 commit hook 內判定"
+  exit 200
+fi
+
 TR="$PROJ/.asp-test-result.json"
 # 解析真實 git index:linked worktree 的 .git 是檔案、index 在 .git/worktrees/<n>/index(#72)
 _GITDIR="$(git -C "$PROJ" rev-parse --absolute-git-dir 2>/dev/null)"
