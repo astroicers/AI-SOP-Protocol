@@ -37,7 +37,8 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) 
 # 會**多攔**的（切段不解析引號與 heredoc）：多行字串或 heredoc 裡，某一行（含有縮排的行）以
 # `git commit` 開頭時會被當成一段 commit——寫文件、`gh pr create --body`、多行 commit 訊息都可能碰到；
 # 只在沒有新鮮測試痕跡時發作。訊息內文有這種行時，前綴的逃生口也會因「不是每一段都帶」而不成立，
-# 改用環境變數形式（在 hook 行程的環境設 ASP_SHIP_OK=1）或先跑測試留痕。
+# 出路：先跑測試留痕；或把多行內文移出指令字串（`gh pr create --body-file <檔>`、`git commit -F <檔>`）。
+# 在 hook 行程的環境設 ASP_SHIP_OK=1 也可以，但那要由啟動 session 的人設，agent 自己做不到。
 #
 # 逃生口寫在指令前綴（`ASP_SHIP_OK=1 git commit …`）時，那個賦值在指令字串裡、不在本 hook 的環境裡。
 # 修前它是靠上面那條 regex 漏接而放行的，不留 bypass 紀錄；現在由這裡認出來，交給下方的逃生口段留痕。
@@ -53,6 +54,13 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
   local s="$1"
   s="${s#"${s%%[![:space:]]*}"}"
   if [[ "$s" =~ $_WORD_RE ]]; then _W="${BASH_REMATCH[1]}"; _REST="${BASH_REMATCH[4]}"; return 0; fi
+  # 引號在這一段裡不成對（被分隔符切開、或含反斜線跳脫的引號）→ 上面的 regex 取不出字。
+  # 不能因此當成「沒有字」：`git commit>"a;b"` 切段後是 `git commit>"a`，取字失敗就把整段判成
+  # 不是 commit，而修前的 regex 會擋（#128 複審第 2 輪 F1）。退回以空白切字，引號當普通字元。
+  if [ -n "$s" ]; then
+    _W="${s%%[[:space:]]*}"; _REST="${s#"$_W"}"; _REST="${_REST#"${_REST%%[![:space:]]*}"}"
+    return 0
+  fi
   _W=""; _REST=""; return 1
 }
 _SEG_OK=0
@@ -123,6 +131,9 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
   # 會讓它變成另一個子命令名的字元（英數、_、-）就算 commit。於是 `commit>log`、`commit</dev/null`、
   # `commit""`、`commit$X`、`commit)`、`commit\` 都算；`commit-tree`、`commit-graph`、`committed` 不算。
   # 這裡不能用全等比對——那會讓上面這些形態整段放行（#128 複審 F1：相對修前是退步）。
+  # 取不出字的情形（引號在本段內不成對）由 _pop_word 退回以空白切字，不會走到空字串。
+  # 「修前會擋的真 commit 現在仍擋」是用差分量的（複審 2500 道隨機指令找出的 15 道退步、
+  # 另加自跑 3000 道），不是證明；差分沒涵蓋的形態不在這個說法裡。
   w="${_W//[\"\'\\]/}"
   [[ "$w" =~ $_COMMIT_RE ]]
 }
