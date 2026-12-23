@@ -141,6 +141,8 @@ hook 解析 `tool_input.command`，輸出 **方式 A**（FC-002：`exit 0` + JSO
 
 **fail-open**：jq 缺 → defer + WARN（留痕）；stdin 空/無法解析 → defer 靜默（no-op、非 fail-open 事件，同 ship-gate）。**絕不死鎖**。
 
+> **2026-12-23 例外（檢查本體換到 asp-ng v1.1.13 之後）**：上面那句「絕不死鎖」對兩種環境不再成立。檢查本體在 **PATH 裡沒有可用的 `tr`**、或 **bash 低於 3.2** 時回 1，而 hook 把 1 當命中——於是那種環境下**每一道 Bash 指令**都被 deny（fail-closed），理由句仍是「偵測到本地毀滅性操作」，每一道還各寫一筆 `GIT-GUARD` block 遙測。這是刻意的：在一個認不出設定鍵的環境裡靜默放行，正是 asp-ng#1928 那個洞的形狀。逃生口不變（`ASP_GIT_OK=1`）。hook 本身沒有改，所以它說不出「這是環境問題」；真正的原因只在檢查本體的輸出裡（「轉小寫自檢失敗」「需要 bash ≥ 3.2」）。
+
 **hook 自身被改繞過** → Iron Rule A **偵測**（CRITICAL_FILE hash 比對，下次 SessionStart 出 BLOCKER；tamper-evidence 非即時阻擋——同 session 內改 hook 要到下次 SessionStart 才被偵測。ADR-019「看守者的看守者」）。
 
 ### 🕳️ 誠實能力邊界（本 hook 明確**不宣稱**擋得住，B7/ADR-019）

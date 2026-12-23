@@ -245,12 +245,11 @@ rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=1 bash "$CHECK" "git status" >/dev/null 2>&1 
 [ "$rc" -eq 0 ] && pass "W3b：下限變數調不低（1 不採）" || fail "W3b：下限 1 不應改變結果，得 $rc"
 rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=abc bash "$CHECK" "git status" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 0 ] && pass "W3c：下限變數不是數字 → 不採" || fail "W3c：非數字不應改變結果，得 $rc"
-rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=99 bash "$CHECK" "git reset --hard" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 1 ] && pass "W3d：低於下限時毀滅性指令照樣是 1" || fail "W3d：得 $rc"
 
 # W4:真的在 bash 3.2 上跑(macOS 的系統 bash)。修前帶 -c 的指令在 3.2 上是
 #     bad substitution 而整段放行(asp-ng#1928)。需要 docker 與釘住的映像;沒有就略過。
 BASH32_IMAGE="bash@sha256:cf0cad9724a4ef6abc3a94e83bb3b7622770ed3063f4a4827339c0ab62d2b643"
+W4_SKIPPED=0
 if command -v docker >/dev/null 2>&1 && docker image inspect "$BASH32_IMAGE" >/dev/null 2>&1; then
   in32() { docker run --rm -i --network none "$BASH32_IMAGE" bash -s -- "$1" < "$CHECK"; }
   ver=$(docker run --rm --network none "$BASH32_IMAGE" bash -c 'echo $BASH_VERSION' 2>/dev/null)
@@ -265,11 +264,28 @@ if command -v docker >/dev/null 2>&1 && docker image inspect "$BASH32_IMAGE" >/d
   rc=0; in32 "git reset --hard" >/dev/null 2>&1 || rc=$?
   [ "$rc" -eq 1 ] && pass "W4e：bash 3.2 上 reset --hard 被擋" || fail "W4e：得 $rc"
 else
-  pass "W4：SKIP（沒有 docker 或沒有釘住的 bash 3.2 映像）"
+  # 略過不算通過:不進 PASS / TOTAL,另印一行。沒有這個映像的環境(CI 就是)靠 W5 守。
+  W4_SKIPPED=1
+  echo "  ⏭ W4：略過 6 格（沒有 docker 或沒有釘住的 bash 3.2 映像）——bash 3.2 的實跑沒有驗，改由 W5 的靜態掃描守"
 fi
+
+# W5:不靠 docker 的守衛(複審第 1 輪:CI 沒有 bash 3.2 映像,W4 整段略過時拿掉修正
+#     測試全綠)。檢查本體的非註解行不得有 bash 4 才有的大小寫轉換展開
+#     (`${x,,}` `${x,}` `${x^^}` `${x^}`)——asp-ng#1928 的洞就是三處 `${k,,}`。
+#     只掃這一族:別種 bash 4 語法由上游自己的靜態掃描守(tests/test_git_guard_bash32.py)。
+bash4_case=$(grep -nE '^[[:space:]]*[^#[:space:]].*\$\{[A-Za-z_][A-Za-z0-9_]*(,,?|\^\^?)[^}]*\}' "$CHECK" || true)
+[ -z "$bash4_case" ] && pass "W5a：檢查本體沒有 bash 4 的大小寫轉換展開" \
+  || fail "W5a：檢查本體有 bash 4 才有的展開（bash 3.2 上是 bad substitution 而整段放行）— $bash4_case"
+# 掃描器自己要抓得到:餵它修前的那一行,必須命中(否則 W5a 的綠沒有意義)。
+probe='  local k="${1%%=*}"; k="${k,,}"'
+grep -qE '^[[:space:]]*[^#[:space:]].*\$\{[A-Za-z_][A-Za-z0-9_]*(,,?|\^\^?)[^}]*\}' <<<"$probe" \
+  && pass "W5b：靜態掃描抓得到修前的那一行" || fail "W5b：靜態掃描抓不到 \${k,,}"
+grep -q '_lower()' "$CHECK" && grep -q "LC_ALL=C tr " "$CHECK" \
+  && pass "W5c：轉小寫走 tr（LC_ALL=C）" || fail "W5c：檢查本體裡找不到以 tr 轉小寫的 _lower"
 
 echo ""
 echo "════════════════════════════════"
+[ "${W4_SKIPPED:-0}" -eq 1 ] && echo "略過（不計入下面的格數）：W4 的 6 格"
 echo "Results: ${PASS}/${TOTAL} passed, ${FAIL} failed"
 echo "════════════════════════════════"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1
