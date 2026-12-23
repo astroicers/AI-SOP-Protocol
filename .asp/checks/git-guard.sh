@@ -22,8 +22,12 @@
 #           同段 `alias.*` 或 `help.autocorrect` 本身**不**擋:它們只讓子命令名不可信,於是
 #           (a)`-c core.hooksPath=/dev/null` 的讀取豁免不成立、(b)`-n` 一律當 commit 的 `-n` 認
 #           (#1050、#1059 複審)。`git -c alias.ci=commit ci -m x` 這種不帶 hook 繞過的形照舊放行
-#   通過 → exit 0。超長(>8192)→ exit 200(GG-SEC-01:純 bash tokenizer O(n²),
-#   上限防 DoS;v4 為靜默放行,本版同為 allow 決策、加印跳過訊息)。
+#   通過 → exit 0。超長(>8192)→ **截斷至上限後照常分析**,並印一行警示(GG-SEC-01:
+#   純 bash tokenizer O(n²),上限防 DoS。不是略過——略過在 gate 語境等於綠燈,尾隨長註解
+#   即可繞過)。**只分析前 8192 字,截斷點之後的分段不受檢**:毀滅性那一段整個落在
+#   截斷點之後時放行、只印截斷警示(已知漏擋,tests/test_git_guard_bash32.py 釘樁)。
+#   沒有 `tr`、或轉小寫的結果不對 → exit 1(設定鍵認不出來時不靜默放行)。
+#   bash 版本低於下限(3.2)→ exit 1(#1928;不在沒驗過的直譯器上靜默放行)。
 #   判定純由指令語法/argv 決定(無狀態);能力邊界見 SPEC-016 與 FC-013
 #   (前綴補全/命令替換/checkout 檔路徑屬已知漏擋釘樁)。
 #
@@ -37,6 +41,43 @@
 #   同日 `Bash(rtk proxy *)` 由 permissions.ask 移除(使用者裁定),那是這條路徑
 #   先前唯一的補償控制——故本剝離不是錦上添花,是接手那個被撤掉的位置。
 set -u
+
+# ── bash 版本下限(#1928)─────────────────────────────────────────────
+# 本檔只用 bash 3.2 就有的語法——macOS 的系統內建 bash 是 3.2,而這支檢查由開發機上的
+# hook 直接呼叫。修前有三處 `${k,,}`(轉小寫,bash 4 才有):在 3.2 上那一行是
+# `bad substitution`,而腳本照樣走完並回 0,於是任何帶 `-c` 的指令整段放行、沒有任何訊息。
+# 語法由 tests/test_git_guard_bash32.py 守(靜態掃描,加 bash:3.2 映像裡的整表差分)。
+# 比下限更舊的 bash 一律**判紅**:在一個沒驗過的直譯器上靜默放行,正是上面那個洞的形狀。
+# `ASP_GIT_GUARD_MIN_BASH_MAJOR` 只給測試用來把下限**往上調**(模擬「這個 bash 太舊」);
+# 它不能把下限調低——比內建下限小、或不是純數字的值一律不採。位數多到 `[ -gt ]` 比不了的
+# 純數字(10 位以上)當成「比任何 bash 都新」:同樣只會加嚴,也不讓 `[` 往 stderr 報錯。
+_MIN_BASH_MAJOR=3
+_MIN_BASH_MINOR=2
+case "${ASP_GIT_GUARD_MIN_BASH_MAJOR:-}" in
+  ''|*[!0-9]*) ;;
+  *) if [ "${#ASP_GIT_GUARD_MIN_BASH_MAJOR}" -gt 9 ]; then
+       _MIN_BASH_MAJOR=999999999; _MIN_BASH_MINOR=0
+     elif [ "${ASP_GIT_GUARD_MIN_BASH_MAJOR}" -gt "$_MIN_BASH_MAJOR" ]; then
+       _MIN_BASH_MAJOR="${ASP_GIT_GUARD_MIN_BASH_MAJOR}"; _MIN_BASH_MINOR=0
+     fi ;;
+esac
+if [ -z "${BASH_VERSINFO:-}" ] \
+   || [ "${BASH_VERSINFO[0]}" -lt "$_MIN_BASH_MAJOR" ] \
+   || { [ "${BASH_VERSINFO[0]}" -eq "$_MIN_BASH_MAJOR" ] && [ "${BASH_VERSINFO[1]}" -lt "$_MIN_BASH_MINOR" ]; }; then
+  echo "❌ git-guard: 需要 bash ≥ ${_MIN_BASH_MAJOR}.${_MIN_BASH_MINOR},這裡是 ${BASH_VERSION:-(不是 bash)}——不在沒驗過的直譯器上判定,視同命中"
+  exit 1
+fi
+
+# 轉小寫。不用 `${x,,}`(bash 4 才有);`tr` 是 POSIX 基線,設定鍵只會是 ASCII。
+# `LC_ALL=C`:逐位元組對照,不受呼叫端 locale 影響。
+_lower() { printf '%s' "$1" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'; }
+# 自檢:`tr` 是外部程式,修前的 `${k,,}` 是內建、不會失敗。PATH 裡沒有 `tr`(或它壞了)時
+# `_lower` 回空字串,`-c core.hooksPath=…` 這一類要轉小寫才認得出的鍵就整個認不出來而放行
+# ——所以轉不了小寫一律**判紅**,不帶著一個失效的謂詞往下判。
+if [ "$(_lower 'A.bC' 2>/dev/null)" != "a.bc" ]; then
+  echo "❌ git-guard: 轉小寫自檢失敗(PATH 裡沒有可用的 tr?)——設定鍵認不出來,不在這種環境判定,視同命中"
+  exit 1
+fi
 
 # 呼叫端未加引號時只會傳進第一個 token(`git`)而靜默通過——視為誤用直接紅,
 # 不讓「引號寫錯」變成無聲關閉護欄(補審 HIGH-6)。
@@ -52,7 +93,8 @@ if [ -z "$CMD" ]; then
 fi
 # GG-SEC-01:純 bash tokenizer 為 O(n²),上限防超長指令 DoS。但**截斷後照常分析**
 # 而非略過——略過在 gate 語境等於綠燈,尾隨長註解即可繞過護欄(補審 BLOCKER-1);
-# 截斷的計算成本與原上限相同,毀滅性謂詞位於指令前段,判定不受影響。
+# 截斷的計算成本與原上限相同。只分析前 8192 字:截斷點之後的分段不受檢(已知漏擋,
+# 見檔頭與 tests/test_git_guard_bash32.py 的釘樁)。
 if [ "${#CMD}" -gt 8192 ]; then
   echo "⚠️  git-guard: 指令超長(>8192),截斷至上限後分析(GG-SEC-01 DoS 防護)"
   CMD="${CMD:0:8192}"
@@ -386,7 +428,7 @@ _pred_worktree() {                   # 第一個非選項參數 = remove 且有 
 #       釘樁一族(FC-013;檔頭能力邊界那一行的「命令替換」同屬引號感知分段看不見的面,
 #       本條是它在引號內子段上的形態——#1059 複審 F5 訂正用字)。
 _is_hook_bypass_key() {   # $1 = 設定鍵(可帶 =value);不分大小寫
-  local k="${1%%=*}"; k="${k,,}"
+  local k="${1%%=*}"; k="$(_lower "$k")"
   case "$k" in
     core.hookspath|include.path) return 0 ;;
     includeif.*.path) return 0 ;;
@@ -413,7 +455,7 @@ _HOOK_WRITE_SUBS=' commit push merge pull rebase am cherry-pick revert submodule
 # `immediate`、`-1`、任何正整數 deciseconds 三族,而 `0`/`never` 這種不自動補的值被一併
 # 認作不可信只是多擋一點(加嚴方向),不值得為它多一張值表。
 _is_subname_untrust_key() {
-  local k="${1%%=*}"; k="${k,,}"
+  local k="${1%%=*}"; k="$(_lower "$k")"
   case "$k" in
     alias.*|help.autocorrect) return 0 ;;
   esac
@@ -421,7 +463,7 @@ _is_subname_untrust_key() {
 }
 
 _hook_kv_is_devnull() {   # $1 = 鍵=值。回 0 = 恰為 core.hookspath=/dev/null(不分大小寫)
-  local k="${1%%=*}" v="${1#*=}"; k="${k,,}"
+  local k="${1%%=*}" v="${1#*=}"; k="$(_lower "$k")"
   [ "$k" = "core.hookspath" ] && [ "$v" = "/dev/null" ]
 }
 
