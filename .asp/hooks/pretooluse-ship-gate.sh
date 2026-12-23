@@ -81,8 +81,8 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
 # 一段指令的**取字預算**:主迴圈每一圈、四個內層迴圈(env / sudo / 其他包裝字的選項、git 的
 # 全域選項)每取一個字,都從同一個計數扣。每取一個字都要對剩下的整串跑一次 regex,所以一段的
 # 耗時是「取字次數 × 取一次的成本」;次數有硬上限。取一次的成本對一般的段隨長度成長,但對
-# **單一個巨字**(沒有空白也沒有分隔符)是平方級:本機 6.5 萬位元組 1.3 秒、13 萬 5.1 秒、
-# 26 萬 20 秒(2026-12-23)——把它封住的是下面的長度上限,不是這個預算。
+# **單一個巨字**(沒有空白也沒有分隔符)是平方級,而且 regex **失配**時(巨字裡引號不成對,
+# 走退回切字那條路)比成功慢約 6 倍——把它封住的是下面的長度上限,不是這個預算。數字見那裡。
 # 沒有上限時是平方級(`sudo` 接 16000 個選項字要一分鐘上下);各迴圈各自設上限也不夠——
 # 主迴圈可剝 64 個包裝字、每個再各帶 63 個選項,相乘後一段仍可取約 8000 次字(#133 複審第 1 輪 F1)。
 # 這件事要緊是因為 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限
@@ -191,17 +191,27 @@ _UNI_SPACES_GLIBC=($'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x8
                    $'\xe2\x80\xa9' $'\xe2\x81\x9f' $'\xe3\x80\x80')
 _UNI_SPACES_EXTRA=($'\xc2\x85' $'\xc2\xa0' $'\xe2\x80\x87' $'\xe2\x80\xaf')
 # 整道指令的長度上限,**以位元組計**(本 hook 固定在 C locale,`${#COMMAND}` 數的是位元組;
-# 一個中日韓字佔 3 個位元組)。取字預算管的是一段之內;段數多時耗時仍隨長度成長(純 ASCII
-# 實測:13 萬段 `a;` 約 14 秒,單一個 26 萬位元組的巨字約 20 秒——後者是量到最慢的形;
-# 含 Unicode 空白時三種讀法各跑一次,最壞約 61 秒),要讓最壞耗時有硬上限,
-# 長度也得有上限。超過就不分段、不判讀,整道當成一段不帶逃生口的 commit(fail-closed)。
-# **實際效果是擋,有新鮮測試痕跡也一樣**:下面把整道指令放進環境變數交給 gate,Linux 上單一
-# 環境變數超過約 128 KB 時 gate 起不來(argument list too long),那被當成沒過(別的平台的
-# 限制不同,沒有實測)。對 commit 這本來就如此(約 128 KB 起);這個上限把它擴到「不是 commit 的
-# 超長指令」。會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,出路是把內容移到檔案。
+# 一個中日韓字佔 3 個位元組)。超過就不分段、不判讀,整道當成一段不帶逃生口的 commit(fail-closed)。
+#
+# 為什麼是 65536(#136;原本 262144):取字預算管的是一段之內的次數,但取一次字的 regex 對
+# 單一個巨字是平方級,失配時更慢。量到最慢的形是「引號不成對的巨字」加兩種 Unicode 空白
+# (三種讀法各跑一次):
+#   - 26 萬位元組(舊上限以內):`env '<26 萬個 x><全形空白><NBSP>` 三種讀法 CPU 724 秒、牆鐘
+#     859 秒(#137 第 1 輪複審實測)——超過 hook 的 600 秒時限,而逾時不擋(FC-016)。
+#   - 6.5 萬位元組(新上限邊上):同一個形 43 秒;一種讀法 11 秒。
+#   量測機器:Intel i7-14700K(24 執行緒)、WSL2 上的 Ubuntu 22.04、bash 5.1.16,當時 load
+#   average 30 到 45(同機有別的工作在跑),各量一次;閒置的機器會快、慢的機器會慢。
+# 平方級沒有消掉,只是上限降到四分之一、最壞耗時降到約十六分之一。沒有窮舉更慢的形。
+# 把取字改成線性另記 #138。
+# 對誤擋的影響:2026-12-23 一台開發機約 20 萬道 Bash 指令的紀錄裡,沒有一道超過 65536 位元組。
+#
+# **超過上限的實際效果是擋,有新鮮測試痕跡也一樣**:65536 到約 128 KB 之間 gate 起得來,有
+# 新鮮痕跡時會放行;再長的話,下面把整道指令放進環境變數交給 gate,Linux 上單一環境變數超過
+# 約 128 KB 時 gate 起不來(argument list too long),那被當成沒過(別的平台的限制不同,沒有
+# 實測)。會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,出路是把內容移到檔案。
 # 前綴的 ASP_SHIP_OK=1 對這種指令無效;唯一的例外是 hook 行程自己的環境設了 ASP_SHIP_OK=1
 # (由啟動 session 的人設),那照舊放行並留 bypass 紀錄。
-_MAX_CMD_LEN=262144
+_MAX_CMD_LEN=65536
 _OVER_LEN=0; _OVER_SEGS=0; _RAW_COMMITS=0
 _ALL_OK=1     # 每一種讀法裡,每一段 commit 都帶 ASP_SHIP_OK=1 → 才算逃生口
 _judge_pass(){ # $1=判讀用的字串;累加 _COMMIT_SEGS / _OVER_SEGS,有任何一段 commit 不帶逃生口就把 _ALL_OK 歸零
@@ -319,11 +329,13 @@ fi
 write_metric block
 # 訊息照實給出路:超限的指令與段,前綴的 ASP_SHIP_OK=1 無效(見上方 _MAX_CMD_LEN、_MAX_STEPS),不建議它。
 if [ "$_OVER_LEN" = "1" ]; then
-  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 位元組（一個中文字算 3 個），不判讀內容、一律擋（有測試痕跡也一樣）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
-elif [ "$_ALT_ONLY" = "1" ]; then
-  _REASON="ASP commit 閘：這道指令裡 git 與子命令之間（或指令開頭）有 Unicode 空白字元（例如全形空白、不換行空白）。把它當成空白來讀時這是一道 git commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）；shell 實際上不會把它當成 git commit 執行。請把那個字元換成一般的空白再下指令，或先跑 /asp-ship 或 make test。指令前綴的 ASP_SHIP_OK=1 對這一類無效。"
+  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 位元組（一個中文字算 3 個），不判讀內容、一律當成 commit 處理：沒有新鮮測試痕跡就擋（超過約 128 KB 時有痕跡也擋）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
+# 預算用完的那一句排在 Unicode 空白那一句之前:一段在某一種讀法下預算用完時,它不是因為「讀成
+# git commit」才被擋,叫人把空白換掉也沒有用(#137 複審 F5)。
 elif [ "$_OVER_SEGS" -gt 0 ]; then
   _REASON="ASP commit 閘：指令裡有一段的前綴或選項太多（包裝字、賦值、選項合計約 60 個字以上），剝不完就當成 commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test，或把那一段縮短。指令前綴的 ASP_SHIP_OK=1 對這種段無效。"
+elif [ "$_ALT_ONLY" = "1" ]; then
+  _REASON="ASP commit 閘：這道指令裡 git 與子命令之間（或指令開頭）有 Unicode 空白字元（例如全形空白、不換行空白）。把它當成空白來讀時這是一道 git commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）；shell 實際上不會把它當成 git commit 執行。請把那個字元換成一般的空白再下指令，或先跑 /asp-ship 或 make test。指令前綴的 ASP_SHIP_OK=1 對這一類無效。"
 else
   _REASON="ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"
 fi
