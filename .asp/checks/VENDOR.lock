@@ -4,7 +4,8 @@
 # 註:test-fresh.sh 為本 repo 自有(P0-5 自 ship-gate hook 抽出),非 vendored,不列入。
 # 2026-12-22:上游 repo 名自 astroicers/asp-ng 更正為 Aries-Crew/asp-ng(2026-08-22 遷入 org);
 #            補第五欄 ref(上游 2026-09-30 起缺它判紅);vendor-verify.sh 重新 vendoring 到 v1.1.12(asp-ng#1904)。
-#            git-guard.sh、adr-draft.sh 內容未動,ref 是上游內容與記錄的 sha256 相符的那個 tag。
-git-guard.sh Aries-Crew/asp-ng .asp/checks/git-guard.sh e6cab79fbd4be9890f8719502b7746ba55824113c6da1090c0251d795d58de29 v0.2.0
+#            adr-draft.sh 內容未動,ref 是上游內容與記錄的 sha256 相符的最早一個 tag(v0.38.0 到 v1.0.19 內容都相同)。
+# 2026-12-22:git-guard.sh 重新 vendoring 到 v1.1.12(asp-ng#1912 的裁定:加嚴的這一支換,adr-draft.sh 會少擋、先不換)。
+git-guard.sh Aries-Crew/asp-ng .asp/checks/git-guard.sh 04e7a16874f56b7a7aff4bcac44565afe9fca923a9986d6f0369939700be6d54 v1.1.12
 adr-draft.sh Aries-Crew/asp-ng .asp/checks/adr-draft.sh f27c53c2360ca455290ee1434a7f60ce00bc1b30da3f2b03294a78f6e217f384 v0.38.0
 vendor-verify.sh Aries-Crew/asp-ng .asp/checks/vendor-verify.sh 43099717701b18f1b933a0b186af4cb5213d6e53ef81105d0f983b41f7065564 v1.1.12

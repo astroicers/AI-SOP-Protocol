@@ -69,7 +69,10 @@ R=$(resolve "$MAIN" "$PLAIN" || true)
 [ "$R" = "$MAIN" ] && pass "T4a 非 git cwd → anchor" || fail "T4a 期望 $MAIN 得 '$R'"
 R=$(resolve "$MAIN/" "$MAIN" || true)   # SH-01：anchor 帶尾斜線不得誤判 worktree
 [ "$R" = "$MAIN" ] && pass "T3b 尾斜線 anchor + cwd=主樹 → anchor（正規化，SH-01）" || fail "T3b 期望 $MAIN 得 '$R'"
-run_audit_wt "$MAIN" "$MAIN/" | grep -q "A19.1" \
+# 先存變數再比對（#126）：pipefail 下 `… | grep -q` 命中第一筆就關管線，寫端若還在寫會收
+# SIGPIPE（退出碼 141），整條管線算失敗——A19.1 明明有印，這一格卻判紅。實測 400 次中 56 次。
+_T3C_OUT=$(run_audit_wt "$MAIN" "$MAIN/")
+grep -q "A19.1" <<<"$_T3C_OUT" \
   && pass "T3c 尾斜線 anchor 主樹 session → A19.1 警告不被誤抑制（SH-01）" \
   || fail "T3c 尾斜線 anchor 被誤判 worktree → A19.1 被抑制"
 BM="$TEST_DIR/bm"; mkdir -p "$BM"; git -C "$BM" init -q
@@ -122,20 +125,23 @@ n=$(grep -c 'rev-parse --git-common-dir' "$GATE" || true)
 echo '{"passed":true}' > "$MAIN/.asp-test-result.json"; sleep 1; echo z1 > "$MAIN/z1"; git -C "$MAIN" add z1   # 主樹 stale
 echo p1 > "$WT/p1"; git -C "$WT" add p1; sleep 1; echo '{"passed":true}' > "$WT/.asp-test-result.json"        # worktree fresh
 R=$(resolve "$MAIN" "$WT" || true)
-if [ "$R" = "$WT" ] && ! run_gate "$WT" "$MAIN" | grep -q '"deny"'; then
+_GATE_OUT=$(run_gate "$WT" "$MAIN")   # 先存變數：同 T3c，避免 pipefail + grep -q 的 SIGPIPE 誤判（#126）
+if [ "$R" = "$WT" ] && ! grep -q '"deny"' <<<"$_GATE_OUT"; then
   pass "T-INV2a cwd=worktree：helper=WT 且 ship-gate 讀 WT（fresh 放行）→ 一致"
 else
   fail "T-INV2a 分歧：helper='$R'（期望 $WT）或 ship-gate 誤用主樹 stale 而擋"
 fi
 echo '{"passed":true}' > "$UNREL/.asp-test-result.json"   # planted fresh 痕跡
 R=$(resolve "$MAIN" "$UNREL" || true)
-if [ "$R" = "$MAIN" ] && run_gate "$UNREL" "$MAIN" | grep -q '"deny"'; then
+_GATE_OUT=$(run_gate "$UNREL" "$MAIN")
+if [ "$R" = "$MAIN" ] && grep -q '"deny"' <<<"$_GATE_OUT"; then
   pass "T-INV2b cwd=無關 repo：helper=anchor 且 ship-gate 守 anchor（擋 planted）→ 一致"
 else
   fail "T-INV2b 分歧：helper='$R'（期望 $MAIN）或 ship-gate 信了 planted 痕跡"
 fi
 R=$(resolve "$MAIN" "$MAIN/sub" || true)
-if [ "$R" = "$MAIN" ] && run_gate "$MAIN/sub" "$MAIN" | grep -q '"deny"'; then
+_GATE_OUT=$(run_gate "$MAIN/sub" "$MAIN")
+if [ "$R" = "$MAIN" ] && grep -q '"deny"' <<<"$_GATE_OUT"; then
   pass "T-INV2c cwd=主樹子目錄：兩者皆 anchor（主樹 stale 擋）→ 一致"
 else
   fail "T-INV2c 分歧：helper='$R'（期望 $MAIN）或 ship-gate 未守 anchor"
