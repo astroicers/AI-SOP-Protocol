@@ -228,6 +228,16 @@ _no_hatch "git 接 100 個全域選項"         "ASP_SHIP_OK=1 git $(_rep --no-p
 _no_hatch "100 個賦值(主迴圈)"            "ASP_SHIP_OK=1 $(_rep A=1 100)git commit -m x"
 _no_hatch "超過長度上限的 commit"         "ASP_SHIP_OK=1 git commit -m '$(_pad 300000)'"
 
+# deny 訊息照實給出路:超限時不建議對它無效的逃生口前綴;一般的 commit 照舊建議
+_reason(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$1"; }
+no_ship; R=$(_reason "$(run_hook "ls $(_pad 300000)")")
+[[ "$R" == *"指令超過 262144 字"* && "$R" == *"寫到檔案再執行"* ]] && pass "超過長度上限的訊息說明長度與出路(寫到檔案)" || fail "超過長度上限的訊息不對:$R"
+[[ "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"ASP_SHIP_OK=1 對超長指令無效"* ]] && pass "…而且不建議逃生口前綴,並說明它無效" || fail "超過長度上限的訊息仍建議逃生口前綴:$R"
+no_ship; R=$(_reason "$(run_hook "sudo $(_rep -x 100)git status")")
+[[ "$R" == *"超過 64 個字"* && "$R" == *"縮短"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"對這種段無效"* ]] && pass "預算用完的訊息說明原因與出路,不建議逃生口前綴" || fail "預算用完的訊息不對:$R"
+no_ship; R=$(_reason "$(run_hook "git commit -m x")")
+[[ "$R" == *"用 ASP_SHIP_OK=1 git commit"* && "$R" != *"無效"* ]] && pass "一般 commit 的訊息照舊(仍建議逃生口前綴)" || fail "一般 commit 的訊息變了:$R"
+
 echo ""; echo "── E. 已知沒有攔的形態(釘住現況;補上時這幾條會紅,提醒改紀錄) ──"
 must_allow "sh -c 包起來(已知缺口)"     'sh -c "git commit -m x"'
 must_allow "bash -c 包起來(已知缺口)"   "bash -c 'git commit -m x'"

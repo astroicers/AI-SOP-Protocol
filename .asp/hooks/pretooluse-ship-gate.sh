@@ -76,12 +76,13 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
 # `ASP_SHIP_OK=1` 對這種段無效(沒剝完就不知道它後面是什麼)。正常指令離這個數很遠。
 _MAX_STEPS=64
 _SEG_OK=0
+_SEG_OVER=0   # 這一段是因為預算用完才被當成 commit(deny 訊息據此不建議無效的逃生口前綴)
 _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
   local s="$1" v w steps=0
-  _SEG_OK=0
+  _SEG_OK=0; _SEG_OVER=0
   while :; do
     # 預算用完還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
-    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
     s="${s#"${s%%[![:space:]]*}"}"
     case "$s" in '('*|'{'*|'!'*) s="${s:1}"; continue ;; esac
     if [[ "$s" =~ $_ASSIGN_RE ]]; then
@@ -96,7 +97,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       env)
         s="$_REST"
         while _pop_word "$s"; do
-          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -u|-C|-S|--unset|--chdir|--split-string) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -107,7 +108,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       sudo)
         s="$_REST"
         while _pop_word "$s"; do
-          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -u|-g|-h|-p|-C|-D|-R|-T|-U|--user|--group|--host|--prompt|--chdir) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -118,7 +119,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       rtk|command|nohup|time|exec|builtin)
         w="$_W"; s="$_REST"
         while _pop_word "$s"; do
-          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -v|-V) [ "$w" = "command" ] && return 1; s="$_REST" ;;   # `command -v git …` 是查詢，不執行
             -*) s="$_REST" ;;
@@ -135,7 +136,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
   [ "${w##*/}" = "git" ] || return 1
   s="$_REST"
   while _pop_word "$s"; do
-    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
     case "$_W" in
       -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
       -*) s="$_REST" ;;
@@ -165,14 +166,16 @@ _COMMIT_SEGS=0; _OK_SEGS=0
 # 指令」。262144 字遠超過正常指令;會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,
 # 出路是把內容移到檔案。前綴的 ASP_SHIP_OK=1 對這種指令無效。
 _MAX_CMD_LEN=262144
+_OVER_LEN=0; _OVER_SEGS=0
 if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
-  _COMMIT_SEGS=1
+  _COMMIT_SEGS=1; _OVER_LEN=1
 else
   while IFS= read -r _seg; do
     [ -n "$_seg" ] || continue            # 空段(連續的分隔符)不必進判讀
     if _segment_is_commit "$_seg"; then
       _COMMIT_SEGS=$((_COMMIT_SEGS+1))
       [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
+      [ "$_SEG_OVER" = "1" ] && _OVER_SEGS=$((_OVER_SEGS+1))
     fi
   done <<<"${COMMAND//[;&|]/$_NL}"
 fi
@@ -250,5 +253,13 @@ fi
 
 # ── 無/stale 測試痕跡 → deny ──
 write_metric block
-jq -cn '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:"ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"}}'
+# 訊息照實給出路:超限的指令與段,前綴的 ASP_SHIP_OK=1 無效(見上方 _MAX_CMD_LEN、_MAX_STEPS),不建議它。
+if [ "$_OVER_LEN" = "1" ]; then
+  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 字，不判讀內容、一律擋（有測試痕跡也一樣）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
+elif [ "$_OVER_SEGS" -gt 0 ]; then
+  _REASON="ASP commit 閘：指令裡有一段的前綴或選項太多（包裝字、賦值、選項合計超過 ${_MAX_STEPS} 個字），剝不完就當成 commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test，或把那一段縮短。指令前綴的 ASP_SHIP_OK=1 對這種段無效。"
+else
+  _REASON="ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"
+fi
+jq -cn --arg r "$_REASON" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
 exit 0
