@@ -16,7 +16,10 @@ set -uo pipefail
 # bash 在 UTF-8 locale 下對「含多位元組字元的長字串」做全域取代(`${x//…/…}`)是平方級:
 # `git commit -m x;` 加 262000 個分號、結尾一個中文字,UTF-8 下 524 秒才判完,C 下不到 2 秒
 # (複審實測)。hook 逾時不擋(見下方 _MAX_STEPS 的註解),所以這是繞過面。固定 C locale 之後
-# 字串一律逐位元組處理:切段、取字、regex 用到的都是 ASCII 字元類,判定不變;長度以位元組計。
+# 字串一律逐位元組處理,長度以位元組計。**有一類判定會因此改變**:UTF-8 locale 下
+# `[[:space:]]` 認得 Unicode 空白(全形空白 U+3000 等),C locale 下只認 ASCII 的六個——
+# `git<全形空白>commit` 在 main 上(hook 行程是 UTF-8 時)會擋,固定 C 之後不擋(#133 複審第 3 輪)。
+# 所以判讀前先把 Unicode 空白換成 ASCII 空白,見下方 _UNI_SPACES。
 # 原本的 locale 存起來,交給 gate 時還它(gate 與它的檢查不該因此換 locale)。
 _LC_ALL_WAS_SET="${LC_ALL+x}"; _LC_ALL_ORIG="${LC_ALL-}"
 export LC_ALL=C
@@ -166,7 +169,24 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
 # 分段用 bash 自己的字串取代，不經 sed：`sed 's/…/\n/'` 把替換字串裡的 \n 當換行是 GNU 的行為，
 # BSD sed（macOS）不保證；那裡若不換行，`git add . && git commit` 會被當成一段而放行。
 _NL=$'\n'
-_COMMIT_SEGS=0; _OK_SEGS=0
+_COMMIT_SEGS=0
+# Unicode 空白:hook 固定在 C locale,`[[:space:]]` 只認 ASCII;而 main 的 hook 跟著行程的 locale 走,
+# UTF-8 下把一部分 Unicode 空白也當空白。「什麼算空白」因此沒有唯一答案,而每一種答案都可能讓某
+# 道指令變成 commit(`git<全形空白>commit`),也可能讓它變成不是(`ls<空白>/usr/bin/git commit`
+# 把那個空白當字的一部分時,整個字的路徑尾段是 git)。做法:**同一道指令照三種讀法各判一次,任何
+# 一種判成 commit 就算 commit**——只會比其中任何一種更嚴,不會更鬆:
+#   1. 原樣(Unicode 空白都不是空白)= main 在 C locale 下的讀法
+#   2. glibc 的 C.UTF-8 當成空白的 15 個碼位換成 ASCII 空白 = main 在 UTF-8(glibc)下的讀法
+#      (2026-12-23 以 glibc 2.35 逐碼位量過 U+0080–U+2FFFF)
+#   3. Unicode 標準空白類(White_Space)裡 ASCII 以外的 19 個碼位全換
+#      U+0085、U+00A0、U+1680、U+2000–U+200A、U+2028、U+2029、U+202F、U+205F、U+3000
+# 換的只是判讀用的副本;交給 gate 的與量長度的仍是原字串。別的 libc 或 locale(macOS、musl、
+# en_US.UTF-8…)認的集合可能介於其間,沒有量。零寬字元(U+200B、U+FEFF)不是空白,不換。
+# 指令裡沒有這些位元組時(絕大多數)只判第一種,不多付成本。
+_UNI_SPACES_GLIBC=($'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84'
+                   $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
+                   $'\xe2\x80\xa9' $'\xe2\x81\x9f' $'\xe3\x80\x80')
+_UNI_SPACES_EXTRA=($'\xc2\x85' $'\xc2\xa0' $'\xe2\x80\x87' $'\xe2\x80\xaf')
 # 整道指令的長度上限,**以位元組計**(本 hook 固定在 C locale,`${#COMMAND}` 數的是位元組;
 # 一個中日韓字佔 3 個位元組)。取字預算管的是一段之內;段數多時耗時仍隨長度成長(純 ASCII
 # 實測:上限以內最慢的形是 13 萬段 `a;`,約 15 到 29 秒,比線性略差),要讓最壞耗時有硬上限,
@@ -179,21 +199,35 @@ _COMMIT_SEGS=0; _OK_SEGS=0
 # (由啟動 session 的人設),那照舊放行並留 bypass 紀錄。
 _MAX_CMD_LEN=262144
 _OVER_LEN=0; _OVER_SEGS=0
-if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
-  _COMMIT_SEGS=1; _OVER_LEN=1
-else
+_ALL_OK=1     # 每一種讀法裡,每一段 commit 都帶 ASP_SHIP_OK=1 → 才算逃生口
+_judge_pass(){ # $1=判讀用的字串;累加 _COMMIT_SEGS / _OVER_SEGS,有任何一段 commit 不帶逃生口就把 _ALL_OK 歸零
+  local _seg
   while IFS= read -r _seg; do
     [ -n "$_seg" ] || continue            # 空段(連續的分隔符)不必進判讀
     if _segment_is_commit "$_seg"; then
       _COMMIT_SEGS=$((_COMMIT_SEGS+1))
-      [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
+      [ "$_SEG_OK" = "1" ] || _ALL_OK=0
       [ "$_SEG_OVER" = "1" ] && _OVER_SEGS=$((_OVER_SEGS+1))
     fi
-  done <<<"${COMMAND//[;&|]/$_NL}"
+  done <<<"${1//[;&|]/$_NL}"
+}
+if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
+  _COMMIT_SEGS=1; _OVER_LEN=1; _ALL_OK=0
+else
+  _judge_pass "$COMMAND"
+  case "$COMMAND" in
+    *$'\xc2'*|*$'\xe1'*|*$'\xe2'*|*$'\xe3'*)      # 有這幾個起始位元組才可能含 Unicode 空白
+      _JUDGE="$COMMAND"
+      for _u in "${_UNI_SPACES_GLIBC[@]}"; do _JUDGE="${_JUDGE//"$_u"/ }"; done
+      if [ "$_JUDGE" != "$COMMAND" ]; then _judge_pass "$_JUDGE"; fi
+      _JUDGE2="$_JUDGE"
+      for _u in "${_UNI_SPACES_EXTRA[@]}"; do _JUDGE2="${_JUDGE2//"$_u"/ }"; done
+      if [ "$_JUDGE2" != "$_JUDGE" ]; then _judge_pass "$_JUDGE2"; fi ;;
+  esac
 fi
 [ "$_COMMIT_SEGS" -gt 0 ] || exit 0
 _PREFIX_SHIP_OK=0
-[ "$_OK_SEGS" -eq "$_COMMIT_SEGS" ] && _PREFIX_SHIP_OK=1
+[ "$_ALL_OK" = "1" ] && _PREFIX_SHIP_OK=1
 
 # ── 解析 commit 實際所在的 git worktree 頂層（#72）──
 # worktree session 下 CLAUDE_PROJECT_DIR 常指向主工作樹 → 檢查錯 repo 的 trace/index

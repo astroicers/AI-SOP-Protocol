@@ -254,8 +254,85 @@ if [ "$(LC_ALL=C.UTF-8 bash -c 'x=中; echo ${#x}' 2>/dev/null)" = "1" ]; then
   no_ship; R=$(jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$(run_hook_utf8 "ls $(head -c 90000 /dev/zero | tr '\0' 'x' | sed 's/x/中/g')")")
   [[ "$R" == *"超過 262144 位元組"* ]] && pass "長度上限以位元組計:9 萬個中文字(27 萬位元組)→ 擋,訊息寫位元組" || fail "9 萬個中文字沒有照位元組上限擋:$R"
 else
-  echo "  ⏭  沒有 C.UTF-8 locale,略過非 ASCII 的六格"
+  # CI 上不准靜默略過:這一組是「耗時不隨 locale 變」唯一的守
+  if [ -n "${CI:-}" ]; then fail "CI 環境沒有 C.UTF-8 locale,非 ASCII 的耗時斷言跑不了"
+  else echo "  ⏭  沒有 C.UTF-8 locale,略過非 ASCII 的耗時與位元組上限那七格"; fi
 fi
+
+# Unicode 空白:hook 固定在 C locale 之後 [[:space:]] 只認 ASCII,所以判讀前把 Unicode 空白換成
+# ASCII 空白(#133 複審第 3 輪 F1)。沒有這一步時,下面每一格在 main 上(hook 行程 UTF-8)擋、
+# 固定 C 之後放行。兩種 hook 行程的 locale 都跑:判定不該隨它變。位元組寫成 $'\xHH',測試檔保持 ASCII 可辨。
+run_hook_c(){ # $1=command;hook 行程在 C locale 下
+  printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
+    "$(printf '%s' "$1" | jq -Rs .)" "$PROJ" \
+    | env -u ASP_SHIP_OK LC_ALL=C LANG=C CLAUDE_PROJECT_DIR="$PROJ" ASP_METRICS_FILE="$METRICS" bash "$HOOK"
+}
+_deny_both(){ # $1=label $2=command:兩種 locale 下都要擋
+  local out
+  no_ship; out=$(run_hook_c "$2");    denied "$out" && pass "擋(C locale):$1"     || fail "漏擋(C locale):$1"
+  if [ "$_HAVE_UTF8" = "1" ]; then
+    no_ship; out=$(run_hook_utf8 "$2"); denied "$out" && pass "擋(UTF-8 locale):$1" || fail "漏擋(UTF-8 locale):$1"
+  fi
+}
+_allow_both(){ # $1=label $2=command:兩種 locale 下都放行
+  local out rc
+  no_ship; out=$(run_hook_c "$2"); rc=$?
+  { [ "$rc" -eq 0 ] && ! denied "$out"; } && pass "放行(C locale):$1" || fail "誤擋或非零退出(C locale,$rc):$1"
+  if [ "$_HAVE_UTF8" = "1" ]; then
+    no_ship; out=$(run_hook_utf8 "$2"); rc=$?
+    { [ "$rc" -eq 0 ] && ! denied "$out"; } && pass "放行(UTF-8 locale):$1" || fail "誤擋或非零退出(UTF-8 locale,$rc):$1"
+  fi
+}
+_HAVE_UTF8=0; [ "$(LC_ALL=C.UTF-8 bash -c 'x=$(printf "\xe4\xb8\xad"); echo ${#x}' 2>/dev/null)" = "1" ] && _HAVE_UTF8=1
+_IDSP=$'\xe3\x80\x80'    # U+3000 全形空白
+_EMSP=$'\xe2\x80\x83'    # U+2003
+# Unicode 空白類(White_Space)裡 ASCII 以外的 19 個碼位,逐個放在 git 與 commit 之間
+_i=0
+for _sp in $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' \
+           $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' \
+           $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' \
+           $'\xe3\x80\x80'; do
+  _i=$((_i+1))
+  _deny_both "git 與 commit 之間是 Unicode 空白(第 $_i 個碼位,位元組 $(printf '%s' "$_sp" | od -An -tx1 | tr -d '\n'))" "git${_sp}commit -m x"
+done
+[ "$_i" -eq 19 ] && pass "Unicode 空白那一組跑滿 19 個碼位" || fail "Unicode 空白那一組只跑了 $_i 個碼位(應為 19)"
+_deny_both "git 空白 全形空白 commit"              "git ${_IDSP}commit -m x"
+_deny_both "git 全形空白 空白 commit"              "git${_IDSP} commit -m x"
+_deny_both "分號之後以全形空白開頭的 git commit"   "echo a;${_IDSP}git commit -m x"
+_deny_both "整道以全形空白開頭的 git commit"       "${_IDSP}git commit -m x"
+_deny_both "sudo 全形空白 git commit"              "sudo${_IDSP}git commit -m x"
+_deny_both "賦值 全形空白 git commit"              "X=1${_IDSP}git commit -m x"
+_deny_both "git U+2003 commit 接全形空白再接選項"  "git${_EMSP}commit${_IDSP}-m x"
+# 把 Unicode 空白換掉也可能讓 main 會擋的寫法變成放行:前一個字黏著路徑時,整個字的尾段是 git。
+# 所以是三種讀法各判一次、任一種判成 commit 就算(見 hook 的註解)。這兩格各只有一種讀法會擋:
+_deny_both "ls U+2006 /usr/bin/git commit(原樣讀:整個字的尾段是 git;main 在 C locale 下擋)" "ls"$'\xe2\x80\x86'"/usr/bin/git commit -m x"
+_deny_both "ls NBSP /usr/bin/git 全形空白 commit(只換 glibc 認的那幾個才擋;main 在 UTF-8 下擋)" "ls"$'\xc2\xa0'"/usr/bin/git${_IDSP}commit -m x"
+_allow_both "全形空白隔開、不是 commit 的指令"      "ls${_IDSP}dir"
+_allow_both "echo 全形空白 git commit(git 不在指令位置)" "echo${_IDSP}git commit"
+_allow_both "零寬字元不是空白:git U+200B commit 不算 commit(main 相同)" "git"$'\xe2\x80\x8b'"commit -m x"
+
+# 三種讀法各判一次,最壞耗時是一種讀法的三倍:13 萬段 `a;` 加一個全形空白與一個 NBSP(三種讀法的字串
+# 互不相同,三次都得跑)。本機約 43 秒;門檻抓寬,要守的是「離 600 秒的時限很遠」。
+no_ship; _t0=$(date +%s); OUT=$(run_hook_c "$(head -c 130000 /dev/zero | tr '\0' 'x' | sed 's/x/a;/g')${_IDSP}"$'\xc2\xa0'); _rc=$?; _t1=$(date +%s)
+{ [ "$_rc" -eq 0 ] && ! denied "$OUT"; } && pass "13 萬段加兩種 Unicode 空白(三種讀法)→ 放行" || fail "13 萬段加兩種 Unicode 空白:rc=$_rc 或被擋"
+[ $((_t1-_t0)) -le 240 ] && pass "…而且在 240 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "三種讀法的最壞形花了 $((_t1-_t0)) 秒(上限 240)"
+
+# 呼叫 gate 時還它原本的 locale(#133 複審第 3 輪 F2):以印環境的替身 gate 釘住三種情形
+_FAKE="$TEST_DIR/fakeasp"; mkdir -p "$_FAKE/.asp/hooks" "$_FAKE/.asp/scripts/lib" "$_FAKE/proj/.git"
+cp "$HOOK" "$_FAKE/.asp/hooks/pretooluse-ship-gate.sh"
+cp "$ASP_ROOT/.asp/scripts/lib/worktree.sh" "$_FAKE/.asp/scripts/lib/" 2>/dev/null || true
+printf '%s\n' '#!/usr/bin/env bash' 'echo "LC_ALL=${LC_ALL-<unset>}|set=${LC_ALL+yes}|LANG=${LANG-<unset>}" > "$ASP_GATE_HOME/seen"' 'exit 1' > "$_FAKE/.asp/gate.sh"
+_gate_sees(){ # $1=label $2=預期 $3...=給 env 的參數
+  local label="$1" want="$2"; shift 2
+  rm -f "$_FAKE/seen"
+  printf '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"},"cwd":"%s"}' "$_FAKE/proj" \
+    | env -u ASP_SHIP_OK "$@" CLAUDE_PROJECT_DIR="$_FAKE/proj" ASP_METRICS_FILE="$METRICS" bash "$_FAKE/.asp/hooks/pretooluse-ship-gate.sh" >/dev/null 2>&1
+  local got; got=$(cat "$_FAKE/seen" 2>/dev/null)
+  [ "$got" = "$want" ] && pass "gate 收到原本的 locale:$label" || fail "gate 收到的 locale 不對($label):要「$want」,得「$got」"
+}
+_gate_sees "LC_ALL 有設(en_US.UTF-8 字樣,不必真的裝)" "LC_ALL=xx_YY.UTF-8|set=yes|LANG=C.UTF-8" LC_ALL=xx_YY.UTF-8 LANG=C.UTF-8
+_gate_sees "LC_ALL 是空字串"                         "LC_ALL=|set=yes|LANG=C.UTF-8"             LC_ALL= LANG=C.UTF-8
+_gate_sees "LC_ALL 沒有設"                           "LC_ALL=<unset>|set=|LANG=C.UTF-8"         -u LC_ALL LANG=C.UTF-8
 
 # deny 訊息照實給出路:超限時不建議對它無效的逃生口前綴;一般的 commit 照舊建議
 _reason(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$1"; }
