@@ -362,7 +362,8 @@ no_ship; R=$(_reason_c "$_ONLY_ALT")
 # 只因第二、三種讀法才被判成 commit 的指令(#136):訊息照實,不建議對它無效的逃生口前綴;
 # 帶了前綴也不算逃生口、不記 bypass(原樣讀時它不是 commit,shell 也不會真的執行 git commit)。
 no_ship; R=$(_reason_c "git${_IDSP}commit -m x")
-[[ "$R" == *"Unicode 空白"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"前綴"*"無效"* ]] && pass "只因 Unicode 空白的讀法被擋:訊息說明原因,不建議逃生口前綴" || fail "Unicode 空白那一類的訊息不對:$R"
+# 成因(把它當成空白來讀時是 git commit)與兩條出路(換成一般的空白、先跑測試)各釘一個片段(#137 複審第 3 輪 P1)
+[[ "$R" == *"Unicode 空白"* && "$R" == *"把它當成空白來讀時這是一道 git commit"* && "$R" == *"換成一般的空白"* && "$R" == *"make test"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"前綴"*"無效"* ]] && pass "只因 Unicode 空白的讀法被擋:訊息說明原因與出路,不建議逃生口前綴" || fail "Unicode 空白那一類的訊息不對:$R"
 no_ship; OUT=$(run_hook_c "ASP_SHIP_OK=1 git${_IDSP}commit -m x")
 denied "$OUT" && pass "ASP_SHIP_OK=1 前綴加 git<全形空白>commit → 擋(前綴對這一類無效)" || fail "ASP_SHIP_OK=1 git<全形空白>commit 被放行"
 metric_has bypass && fail "ASP_SHIP_OK=1 git<全形空白>commit 多記了一筆 bypass" || pass "…而且沒有記 bypass"
