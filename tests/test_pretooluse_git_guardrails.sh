@@ -210,6 +210,64 @@ expect_defer "V4m" "rtk git push -u origin feat/x"
 expect_defer "V4n" "git merge --no-ff feat/x"
 expect_defer "V4o" "git config user.name x"
 
+echo ""; echo "── W. git-guard.sh 重新 vendoring 到 asp-ng v1.1.13 之後的判定（asp-ng#1912、asp-ng#1928）──"
+# v1.1.12 → v1.1.13 的差異只有一件:三處 `${k,,}`(bash 4 才有的轉小寫)換成 `tr`,
+# 外加兩道「環境不對就判紅」的守衛。bash 4 以上的日常判定不變;變的是下面三種環境。
+CHECK="$ASP_ROOT/.asp/checks/git-guard.sh"
+
+# W1:設定鍵不分大小寫(轉小寫那條路換了實作,結果不得變)
+expect_deny  "W1a" "git -c CORE.HOOKSPATH=/tmp/x commit -m x"
+expect_deny  "W1b" "git -c Core.HooksPath=/tmp/x push"
+expect_deny  "W1c" "git config CORE.hooksPath /tmp/x"
+expect_defer "W1d" "git -c user.name=x commit -m x"
+expect_defer "W1e" "git -c core.hooksPath=/dev/null status"
+
+# W2:PATH 裡沒有 tr → 檢查本體回 1(修前轉小寫是內建、不會失敗;現在轉不了就判紅,
+#     不帶著一個失效的謂詞往下判)。hook 的契約把 1 當命中,所以這種環境下**每一道**
+#     Bash 指令都會被 deny——fail-closed,逃生口仍是 ASP_GIT_OK=1。
+NOTR="$TEST_DIR/no-tr-bin"; mkdir -p "$NOTR"
+for t in bash jq cat dirname date basename mkdir grep; do
+  src="$(command -v "$t" 2>/dev/null)" && ln -sf "$src" "$NOTR/$t"
+done
+rc=0; out=$(PATH="$NOTR" bash "$CHECK" "git status" 2>&1) || rc=$?
+[ "$rc" -eq 1 ] && pass "W2a：沒有 tr → 檢查本體 exit 1" || fail "W2a：沒有 tr 應 exit 1，得 $rc — $out"
+grep -q "轉小寫自檢失敗" <<<"$out" && pass "W2b：訊息說得出是 tr" || fail "W2b：訊息沒有說是轉小寫自檢 — $out"
+rm -f "$METRICS"
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | PATH="$NOTR" ASP_METRICS_FILE="$METRICS" bash "$HOOK")
+denied "$out" && pass "W2c：沒有 tr → hook 對任何指令都 deny（fail-closed）" || fail "W2c：沒有 tr 時 hook 應 deny"
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | PATH="$NOTR" ASP_GIT_OK=1 ASP_METRICS_FILE="$METRICS" bash "$HOOK")
+denied "$out" && fail "W2d：ASP_GIT_OK=1 應仍是逃生口" || pass "W2d：沒有 tr 時 ASP_GIT_OK=1 仍放行"
+
+# W3:bash 版本下限。下限變數只能把門檻往上調(測試用),調不低。
+rc=0; out=$(ASP_GIT_GUARD_MIN_BASH_MAJOR=99 bash "$CHECK" "git status" 2>&1) || rc=$?
+[ "$rc" -eq 1 ] && grep -q "需要 bash" <<<"$out" && pass "W3a：bash 低於下限 → exit 1 並說明" || fail "W3a：應 exit 1 並說明，得 $rc — $out"
+rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=1 bash "$CHECK" "git status" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] && pass "W3b：下限變數調不低（1 不採）" || fail "W3b：下限 1 不應改變結果，得 $rc"
+rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=abc bash "$CHECK" "git status" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] && pass "W3c：下限變數不是數字 → 不採" || fail "W3c：非數字不應改變結果，得 $rc"
+rc=0; ASP_GIT_GUARD_MIN_BASH_MAJOR=99 bash "$CHECK" "git reset --hard" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && pass "W3d：低於下限時毀滅性指令照樣是 1" || fail "W3d：得 $rc"
+
+# W4:真的在 bash 3.2 上跑(macOS 的系統 bash)。修前帶 -c 的指令在 3.2 上是
+#     bad substitution 而整段放行(asp-ng#1928)。需要 docker 與釘住的映像;沒有就略過。
+BASH32_IMAGE="bash@sha256:cf0cad9724a4ef6abc3a94e83bb3b7622770ed3063f4a4827339c0ab62d2b643"
+if command -v docker >/dev/null 2>&1 && docker image inspect "$BASH32_IMAGE" >/dev/null 2>&1; then
+  in32() { docker run --rm -i --network none "$BASH32_IMAGE" bash -s -- "$1" < "$CHECK"; }
+  ver=$(docker run --rm --network none "$BASH32_IMAGE" bash -c 'echo $BASH_VERSION' 2>/dev/null)
+  case "$ver" in 3.2.*) pass "W4：映像裡是 bash $ver" ;; *) fail "W4：映像裡不是 bash 3.2（$ver）" ;; esac
+  rc=0; out=$(in32 "git -c core.hooksPath=/tmp/x commit -m x" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4a：bash 3.2 上 -c core.hooksPath 被擋" || fail "W4a：bash 3.2 上應擋，得 $rc — $out"
+  rc=0; out=$(in32 "git -c CORE.HOOKSPATH=/tmp/x push" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4b：bash 3.2 上大寫的鍵也被擋" || fail "W4b：得 $rc — $out"
+  grep -q "bad substitution" <<<"$out" && fail "W4c：bash 3.2 上還有 bad substitution" || pass "W4c：bash 3.2 上沒有 bad substitution"
+  rc=0; in32 "git status" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && pass "W4d：bash 3.2 上無害指令放行" || fail "W4d：得 $rc"
+  rc=0; in32 "git reset --hard" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4e：bash 3.2 上 reset --hard 被擋" || fail "W4e：得 $rc"
+else
+  pass "W4：SKIP（沒有 docker 或沒有釘住的 bash 3.2 映像）"
+fi
+
 echo ""
 echo "════════════════════════════════"
 echo "Results: ${PASS}/${TOTAL} passed, ${FAIL} failed"
