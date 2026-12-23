@@ -266,8 +266,8 @@ else
   else echo "  ⏭  沒有 C.UTF-8 locale,略過非 ASCII 的耗時與位元組上限那七格"; fi
 fi
 
-# Unicode 空白:hook 固定在 C locale 之後 [[:space:]] 只認 ASCII,所以同一道指令照三種讀法各判一次(原樣、換掉 glibc 認的 15 個碼位、換掉全部 19 個);下面寫「換成
-# ASCII 空白(#133 複審第 3 輪 F1)。沒有這一步時,下面多數格在 main 上(hook 行程 UTF-8)擋、
+# Unicode 空白:hook 固定在 C locale 之後 [[:space:]] 只認 ASCII,所以同一道指令照三種讀法各判一次(原樣、把 glibc 認的 15 個碼位換成
+# ASCII 空白、把全部 19 個換成 ASCII 空白;#133 複審第 3 輪 F1)。沒有後兩種讀法時,下面多數格在 main 上(hook 行程 UTF-8)擋、
 # 固定 C 之後放行——例外是 glibc 不認作空白的 4 個碼位(U+0085、U+00A0、U+2007、U+202F)那幾格與
 # 「ls U+2006 /usr/bin/git commit」那一格:main 在 UTF-8 下是放行的,這裡照 Unicode 的定義從嚴。兩種 hook 行程的 locale 都跑:判定不該隨它變。位元組寫成 $'\xHH',測試檔保持 ASCII 可辨。
 run_hook_c(){ # $1=command;hook 行程在 C locale 下
@@ -340,20 +340,23 @@ _allow_both "echo 全形空白 git commit(git 不在指令位置)" "echo${_IDSP}
 _allow_both "零寬字元不是空白:git U+200B commit 不算 commit(main 相同)" "git"$'\xe2\x80\x8b'"commit -m x"
 
 # 三種讀法各判一次,最壞耗時是一種讀法的三倍。量到最慢的形是**引號不成對的巨字**加一個全形空白與
-# 一個 NBSP:取字的 regex 對單一個巨字是平方級,失配(引號不成對,走退回切字)時又比成功慢約 6 倍;
+# 一個 NBSP:取一個字的成本對單一個巨字是平方級(在參數展開,不在 regex;見 hook 取字預算那段註解),引號不成對時每種讀法又多走幾次退回切字;
 # 前面的 `env` 讓它在取 env 的選項時就碰上。長度上限 65536 把它封在本機約 43 秒(舊上限 262144
-# 時同一個形是 CPU 724 秒,超過 hook 的時限;#137 第 1 輪複審實測)。門檻抓寬,要守的是「離 600 秒
-# 的時限很遠」。沒有窮舉更慢的形。
+# 時同一個形是 CPU 724 秒,超過 hook 的時限;#137 第 1 輪複審實測)。門檻照舊抓寬(240 秒,實際約 30 到 50 秒),要守的是不靠近 600 秒的時限;守住長度上限本身的是上面
+# 65536 / 65537 那幾格,不是這兩格(受測字串固定 65000 位元組)。沒有窮舉更慢的形。
 no_ship; _t0=$(date +%s); OUT=$(run_hook_c "env '$(head -c 65000 /dev/zero | tr '\0' 'x')${_IDSP}"$'\xc2\xa0'); _rc=$?; _t1=$(date +%s)
 [ "$_rc" -eq 0 ] && pass "env 加引號不成對的 6.5 萬位元組巨字加兩種 Unicode 空白(三種讀法)→ 正常結束" || fail "引號不成對的巨字:hook 非零退出($_rc)"
-[ $((_t1-_t0)) -le 300 ] && pass "…而且在 300 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "三種讀法的最壞形花了 $((_t1-_t0)) 秒(上限 300)"
+[ $((_t1-_t0)) -le 240 ] && pass "…而且在 240 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "三種讀法的最壞形花了 $((_t1-_t0)) 秒(上限 240)"
 no_ship; _t0=$(date +%s); OUT=$(run_hook_c "git commit -m x;env '$(head -c 65000 /dev/zero | tr '\0' 'x')${_IDSP}"$'\xc2\xa0'";'"); _t1=$(date +%s)
 denied "$OUT" && pass "同一個最壞形前面有真的 git commit → 擋(沒有被拖過時限)" || fail "最壞形前面的 git commit 漏擋"
-[ $((_t1-_t0)) -le 300 ] && pass "…而且在 300 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "最壞形加 commit 花了 $((_t1-_t0)) 秒(上限 300)"
+[ $((_t1-_t0)) -le 240 ] && pass "…而且在 240 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "最壞形加 commit 花了 $((_t1-_t0)) 秒(上限 240)"
 
 # 預算用完的段在某一種讀法下才出現時,訊息是「前綴或選項太多」那一句,不是 Unicode 空白那一句(#137 複審 F5)
 _reason_c(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$(run_hook_c "$1")"; }
-no_ship; R=$(_reason_c "sudo $(_rep "-a${_IDSP}" 100)x")
+# 選項之間**只有**全形空白、沒有 ASCII 空白(不用 _rep,它會在每個單位後面補一個 ASCII 空白,那樣
+# 原樣讀就已經預算用完,走不到要守的分支——#137 複審第 2 輪 N1)。原樣讀時整串是一個字、不是 commit。
+_ONLY_ALT="sudo "; for ((_i=0;_i<100;_i++)); do _ONLY_ALT+="-a${_IDSP}"; done; _ONLY_ALT+="x"
+no_ship; R=$(_reason_c "$_ONLY_ALT")
 [[ "$R" == *"前綴或選項太多"* && "$R" != *"把它當成空白來讀"* ]] && pass "只在 Unicode 空白讀法下預算用完:訊息說選項太多,不叫人換空白" || fail "預算用完加 Unicode 空白的訊息不對:$R"
 
 # 只因第二、三種讀法才被判成 commit 的指令(#136):訊息照實,不建議對它無效的逃生口前綴;
@@ -406,7 +409,7 @@ _gate_cmd_is_original "LC_ALL 沒有設" -u LC_ALL LANG=C.UTF-8
 # deny 訊息照實給出路:超限時不建議對它無效的逃生口前綴;一般的 commit 照舊建議
 _reason(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$1"; }
 no_ship; R=$(_reason "$(run_hook "ls $(_pad 300000)")")
-[[ "$R" == *"指令超過 65536 位元組"* && "$R" == *"寫到檔案再執行"* ]] && pass "超過長度上限的訊息說明長度與出路(寫到檔案)" || fail "超過長度上限的訊息不對:$R"
+[[ "$R" == *"指令超過 65536 位元組"* && "$R" == *"寫到檔案再執行"* && "$R" == *"沒有新鮮測試痕跡就擋"* && "$R" == *"超過約 128 KB 時有痕跡也擋"* ]] && pass "超過長度上限的訊息說明長度與出路(寫到檔案)" || fail "超過長度上限的訊息不對:$R"
 [[ "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"ASP_SHIP_OK=1 對超長指令無效"* ]] && pass "…而且不建議逃生口前綴,並說明它無效" || fail "超過長度上限的訊息仍建議逃生口前綴:$R"
 no_ship; R=$(_reason "$(run_hook "sudo $(_rep -x 100)git status")")
 [[ "$R" == *"前綴或選項太多"* && "$R" == *"縮短"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"對這種段無效"* ]] && pass "預算用完的訊息說明原因與出路,不建議逃生口前綴" || fail "預算用完的訊息不對:$R"
