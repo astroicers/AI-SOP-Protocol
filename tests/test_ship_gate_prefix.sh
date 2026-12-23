@@ -260,8 +260,9 @@ else
 fi
 
 # Unicode 空白:hook 固定在 C locale 之後 [[:space:]] 只認 ASCII,所以判讀前把 Unicode 空白換成
-# ASCII 空白(#133 複審第 3 輪 F1)。沒有這一步時,下面每一格在 main 上(hook 行程 UTF-8)擋、
-# 固定 C 之後放行。兩種 hook 行程的 locale 都跑:判定不該隨它變。位元組寫成 $'\xHH',測試檔保持 ASCII 可辨。
+# ASCII 空白(#133 複審第 3 輪 F1)。沒有這一步時,下面多數格在 main 上(hook 行程 UTF-8)擋、
+# 固定 C 之後放行——例外是 glibc 不認作空白的 4 個碼位(U+0085、U+00A0、U+2007、U+202F)那幾格與
+# 「ls U+2006 /usr/bin/git commit」那一格:main 在 UTF-8 下是放行的,這裡照 Unicode 的定義從嚴。兩種 hook 行程的 locale 都跑:判定不該隨它變。位元組寫成 $'\xHH',測試檔保持 ASCII 可辨。
 run_hook_c(){ # $1=command;hook 行程在 C locale 下
   printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
     "$(printf '%s' "$1" | jq -Rs .)" "$PROJ" \
@@ -286,14 +287,34 @@ _allow_both(){ # $1=label $2=command:兩種 locale 下都放行
 _HAVE_UTF8=0; [ "$(LC_ALL=C.UTF-8 bash -c 'x=$(printf "\xe4\xb8\xad"); echo ${#x}' 2>/dev/null)" = "1" ] && _HAVE_UTF8=1
 _IDSP=$'\xe3\x80\x80'    # U+3000 全形空白
 _EMSP=$'\xe2\x80\x83'    # U+2003
-# Unicode 空白類(White_Space)裡 ASCII 以外的 19 個碼位,逐個放在 git 與 commit 之間
+# Unicode 空白類(White_Space)裡 ASCII 以外的 19 個碼位,逐個放在 git 與 commit 之間。
+# 清單不再手抄一份位元組(#136):這裡只寫**碼位的數值**,UTF-8 位元組由 _utf8 算出;hook 的兩個
+# 陣列從 hook 檔裡取出來對帳——兩邊的表示法不同(數值對位元組),抄錯同一處不會一起錯。
+_utf8(){ # $1=碼位(十進位或 0x…)→ 印出 UTF-8 位元組(只處理到 U+FFFF,夠用)
+  local c=$(($1)) o
+  if   [ "$c" -lt 128 ];  then printf -v o '\\x%02x' "$c"
+  elif [ "$c" -lt 2048 ]; then printf -v o '\\x%02x\\x%02x' $((192 | c >> 6)) $((128 | c & 63))
+  else printf -v o '\\x%02x\\x%02x\\x%02x' $((224 | c >> 12)) $((128 | (c >> 6) & 63)) $((128 | c & 63)); fi
+  printf "$o"
+}
+_hex(){ printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+# glibc 的 C.UTF-8 認作空白的 15 個,與 Unicode 另外多的 4 個(見 hook 的註解)
+_CP_GLIBC="0x1680 0x2000 0x2001 0x2002 0x2003 0x2004 0x2005 0x2006 0x2008 0x2009 0x200A 0x2028 0x2029 0x205F 0x3000"
+_CP_EXTRA="0x0085 0x00A0 0x2007 0x202F"
+[ "$(_hex "$(_utf8 0x3000)")" = "e38080" ] && [ "$(_hex "$(_utf8 0xA0)")" = "c2a0" ] && [ "$(_hex "$(_utf8 0x41)")" = "41" ] \
+  && pass "_utf8 自己算得對(U+3000、U+00A0、U+0041 三個已知答案)" || fail "_utf8 算錯:$(_hex "$(_utf8 0x3000)") $(_hex "$(_utf8 0xA0)") $(_hex "$(_utf8 0x41)")"
+# 從 hook 檔取出兩個陣列的定義(只取那兩段賦值,不執行 hook 的其他部分)
+eval "$(sed -n '/^_UNI_SPACES_GLIBC=(/,/)$/p; /^_UNI_SPACES_EXTRA=(/,/)$/p' "$HOOK")"
+_want_g="$(for c in $_CP_GLIBC; do _hex "$(_utf8 "$c")"; echo; done | sort | tr '\n' ' ')"
+_got_g="$(for b in "${_UNI_SPACES_GLIBC[@]}"; do _hex "$b"; echo; done | sort | tr '\n' ' ')"
+_want_e="$(for c in $_CP_EXTRA; do _hex "$(_utf8 "$c")"; echo; done | sort | tr '\n' ' ')"
+_got_e="$(for b in "${_UNI_SPACES_EXTRA[@]}"; do _hex "$b"; echo; done | sort | tr '\n' ' ')"
+[ "${#_UNI_SPACES_GLIBC[@]}" -eq 15 ] && [ "$_got_g" = "$_want_g" ] && pass "hook 的 _UNI_SPACES_GLIBC 與 15 個碼位算出的位元組逐項相同" || fail "hook 的 _UNI_SPACES_GLIBC 對不上:要「$_want_g」,得「$_got_g」"
+[ "${#_UNI_SPACES_EXTRA[@]}" -eq 4 ] && [ "$_got_e" = "$_want_e" ] && pass "hook 的 _UNI_SPACES_EXTRA 與 4 個碼位算出的位元組逐項相同" || fail "hook 的 _UNI_SPACES_EXTRA 對不上:要「$_want_e」,得「$_got_e」"
 _i=0
-for _sp in $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' \
-           $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' \
-           $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' \
-           $'\xe3\x80\x80'; do
-  _i=$((_i+1))
-  _deny_both "git 與 commit 之間是 Unicode 空白(第 $_i 個碼位,位元組 $(printf '%s' "$_sp" | od -An -tx1 | tr -d '\n'))" "git${_sp}commit -m x"
+for _cp in $_CP_GLIBC $_CP_EXTRA; do
+  _i=$((_i+1)); _sp="$(_utf8 "$_cp")"
+  _deny_both "git 與 commit 之間是 Unicode 空白(U+$(printf '%04X' "$((_cp))"),位元組 $(_hex "$_sp"))" "git${_sp}commit -m x"
 done
 [ "$_i" -eq 19 ] && pass "Unicode 空白那一組跑滿 19 個碼位" || fail "Unicode 空白那一組只跑了 $_i 個碼位(應為 19)"
 _deny_both "git 空白 全形空白 commit"              "git ${_IDSP}commit -m x"
@@ -311,11 +332,31 @@ _allow_both "全形空白隔開、不是 commit 的指令"      "ls${_IDSP}dir"
 _allow_both "echo 全形空白 git commit(git 不在指令位置)" "echo${_IDSP}git commit"
 _allow_both "零寬字元不是空白:git U+200B commit 不算 commit(main 相同)" "git"$'\xe2\x80\x8b'"commit -m x"
 
-# 三種讀法各判一次,最壞耗時是一種讀法的三倍:13 萬段 `a;` 加一個全形空白與一個 NBSP(三種讀法的字串
-# 互不相同,三次都得跑)。本機約 43 秒;門檻抓寬,要守的是「離 600 秒的時限很遠」。
-no_ship; _t0=$(date +%s); OUT=$(run_hook_c "$(head -c 130000 /dev/zero | tr '\0' 'x' | sed 's/x/a;/g')${_IDSP}"$'\xc2\xa0'); _rc=$?; _t1=$(date +%s)
-{ [ "$_rc" -eq 0 ] && ! denied "$OUT"; } && pass "13 萬段加兩種 Unicode 空白(三種讀法)→ 放行" || fail "13 萬段加兩種 Unicode 空白:rc=$_rc 或被擋"
-[ $((_t1-_t0)) -le 240 ] && pass "…而且在 240 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "三種讀法的最壞形花了 $((_t1-_t0)) 秒(上限 240)"
+# 三種讀法各判一次,最壞耗時是一種讀法的三倍。量到最慢的形是**單一個巨字**(整道指令沒有空白也沒有
+# 分隔符)加一個全形空白與一個 NBSP——三種讀法的字串互不相同,三次都得跑,而取一個字的 regex 對
+# 單一個字是平方級(本機 6.5 萬字 1.3 秒、13 萬 5.1 秒、26 萬 20 秒);長度上限把它封在一種讀法
+# 約 20 秒、三種約 61 秒(複審在它的機器上量到 56.8 秒)。門檻抓寬,要守的是「離 600 秒的時限很遠」。
+no_ship; _t0=$(date +%s); OUT=$(run_hook_c "$(head -c 260000 /dev/zero | tr '\0' 'x')${_IDSP}"$'\xc2\xa0'); _rc=$?; _t1=$(date +%s)
+{ [ "$_rc" -eq 0 ] && ! denied "$OUT"; } && pass "26 萬位元組的單一巨字加兩種 Unicode 空白(三種讀法)→ 放行" || fail "單一巨字加兩種 Unicode 空白:rc=$_rc 或被擋"
+[ $((_t1-_t0)) -le 300 ] && pass "…而且在 300 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "三種讀法的最壞形花了 $((_t1-_t0)) 秒(上限 300)"
+
+# 只因第二、三種讀法才被判成 commit 的指令(#136):訊息照實,不建議對它無效的逃生口前綴;
+# 帶了前綴也不算逃生口、不記 bypass(原樣讀時它不是 commit,shell 也不會真的執行 git commit)。
+_reason_c(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$(run_hook_c "$1")"; }
+no_ship; R=$(_reason_c "git${_IDSP}commit -m x")
+[[ "$R" == *"Unicode 空白"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"前綴"*"無效"* ]] && pass "只因 Unicode 空白的讀法被擋:訊息說明原因,不建議逃生口前綴" || fail "Unicode 空白那一類的訊息不對:$R"
+no_ship; OUT=$(run_hook_c "ASP_SHIP_OK=1 git${_IDSP}commit -m x")
+denied "$OUT" && pass "ASP_SHIP_OK=1 前綴加 git<全形空白>commit → 擋(前綴對這一類無效)" || fail "ASP_SHIP_OK=1 git<全形空白>commit 被放行"
+metric_has bypass && fail "ASP_SHIP_OK=1 git<全形空白>commit 多記了一筆 bypass" || pass "…而且沒有記 bypass"
+no_ship; OUT=$(run_hook_c "ASP_SHIP_OK=1 git"$'\xc2\xa0'"commit -m x")
+denied "$OUT" && pass "ASP_SHIP_OK=1 前綴加 git<NBSP>commit → 擋" || fail "ASP_SHIP_OK=1 git<NBSP>commit 被放行"
+metric_has bypass && fail "ASP_SHIP_OK=1 git<NBSP>commit 多記了一筆 bypass" || pass "…而且沒有記 bypass"
+# 對照:原樣讀就是 commit 的,訊息裡有 Unicode 空白也照常認前綴逃生口、照常記 bypass
+no_ship; OUT=$(run_hook_c "ASP_SHIP_OK=1 git commit -m 'a${_IDSP}b'")
+denied "$OUT" && fail "訊息含全形空白的 ASP_SHIP_OK=1 git commit 被擋" || pass "訊息含全形空白的 ASP_SHIP_OK=1 git commit → 照常放行"
+metric_has bypass && pass "…而且照常記 bypass" || fail "訊息含全形空白的前綴逃生口沒有記 bypass"
+no_ship; R=$(_reason_c "git commit -m 'a${_IDSP}b'")
+[[ "$R" == *"用 ASP_SHIP_OK=1 git commit"* && "$R" != *"Unicode 空白"* ]] && pass "原樣讀就是 commit 的:訊息照舊(建議逃生口前綴)" || fail "一般 commit(訊息含全形空白)的訊息變了:$R"
 
 # 呼叫 gate 時還它原本的 locale(#133 複審第 3 輪 F2):以印環境的替身 gate 釘住三種情形
 _FAKE="$TEST_DIR/fakeasp"; mkdir -p "$_FAKE/.asp/hooks" "$_FAKE/.asp/scripts/lib" "$_FAKE/proj/.git"
@@ -333,6 +374,12 @@ _gate_sees(){ # $1=label $2=預期 $3...=給 env 的參數
 _gate_sees "LC_ALL 有設(en_US.UTF-8 字樣,不必真的裝)" "LC_ALL=xx_YY.UTF-8|set=yes|LANG=C.UTF-8" LC_ALL=xx_YY.UTF-8 LANG=C.UTF-8
 _gate_sees "LC_ALL 是空字串"                         "LC_ALL=|set=yes|LANG=C.UTF-8"             LC_ALL= LANG=C.UTF-8
 _gate_sees "LC_ALL 沒有設"                           "LC_ALL=<unset>|set=|LANG=C.UTF-8"         -u LC_ALL LANG=C.UTF-8
+# 交給 gate 的是**原字串**,不是換過空白的判讀副本(#136)
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s" "$ASP_GATE_COMMAND" > "$ASP_GATE_HOME/cmd"' 'exit 1' > "$_FAKE/.asp/gate.sh"
+_orig="X=1${_IDSP}git"$'\xc2\xa0'"commit -m 'a${_EMSP}b'"
+printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' "$(printf '%s' "$_orig" | jq -Rs .)" "$_FAKE/proj" \
+  | env -u ASP_SHIP_OK LC_ALL=C.UTF-8 CLAUDE_PROJECT_DIR="$_FAKE/proj" ASP_METRICS_FILE="$METRICS" bash "$_FAKE/.asp/hooks/pretooluse-ship-gate.sh" >/dev/null 2>&1
+[ "$(_hex "$(cat "$_FAKE/cmd" 2>/dev/null)")" = "$(_hex "$_orig")" ] && pass "gate 收到的指令是原字串(Unicode 空白沒有被換掉)" || fail "gate 收到的指令不是原字串:$(_hex "$(cat "$_FAKE/cmd" 2>/dev/null)" | cut -c1-80)"
 
 # deny 訊息照實給出路:超限時不建議對它無效的逃生口前綴;一般的 commit 照舊建議
 _reason(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$1"; }
