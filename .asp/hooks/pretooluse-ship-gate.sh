@@ -12,6 +12,18 @@
 
 set -uo pipefail
 
+# ── 字串處理固定在 C locale(#133 複審第 2 輪)──
+# bash 在 UTF-8 locale 下對「含多位元組字元的長字串」做全域取代(`${x//…/…}`)是平方級:
+# `git commit -m x;` 加 262000 個分號、結尾一個中文字,UTF-8 下 524 秒才判完,C 下不到 2 秒
+# (複審實測)。hook 逾時不擋(見下方 _MAX_STEPS 的註解),所以這是繞過面。固定 C locale 之後
+# 字串一律逐位元組處理,長度以位元組計。**有一類判定會因此改變**:UTF-8 locale 下
+# `[[:space:]]` 認得 Unicode 空白(全形空白 U+3000 等),C locale 下只認 ASCII 的六個——
+# `git<全形空白>commit` 在 main 上(hook 行程是 UTF-8 時)會擋,固定 C 之後不擋(#133 複審第 3 輪)。
+# 所以判讀前先把 Unicode 空白換成 ASCII 空白,見下方 _UNI_SPACES。
+# 原本的 locale 存起來,交給 gate 時還它(gate 與它的檢查不該因此換 locale)。
+_LC_ALL_WAS_SET="${LC_ALL+x}"; _LC_ALL_ORIG="${LC_ALL-}"
+export LC_ALL=C
+
 # ── fail-open：jq 缺 → 放行（defer），強制力讓位於可用性 ──
 command -v jq >/dev/null 2>&1 || { echo "[ASP] pretooluse-ship-gate: jq 缺，fail-open 放行" >&2; exit 0; }
 
@@ -43,6 +55,8 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) 
 # 逃生口寫在指令前綴（`ASP_SHIP_OK=1 git commit …`）時，那個賦值在指令字串裡、不在本 hook 的環境裡。
 # 修前它是靠上面那條 regex 漏接而放行的，不留 bypass 紀錄；現在由這裡認出來，交給下方的逃生口段留痕。
 # 一道指令裡有多段 commit 時，每一段都要帶 ASP_SHIP_OK=1 才算逃生口。
+# 前綴或選項多到用完取字預算的段(見 _MAX_STEPS)一律當成不帶逃生口的 commit——那種段前綴的
+# ASP_SHIP_OK=1 無效,出路是先跑測試留痕或把指令縮短。
 # regex 裡的引號用變數帶進去:GNU 的 ERE 把 \' 當成「字串結尾」,不能用反斜線跳脫引號。
 _SQ="'"; _DQ='"'
 _QWORD="(${_SQ}[^${_SQ}]*${_SQ}|${_DQ}[^${_DQ}]*${_DQ}|[^[:space:]${_SQ}${_DQ}])"
@@ -63,14 +77,24 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
   fi
   _W=""; _REST=""; return 1
 }
+# 一段指令的**取字預算**:主迴圈每一圈、四個內層迴圈(env / sudo / 其他包裝字的選項、git 的
+# 全域選項)每取一個字,都從同一個計數扣。每取一個字都要對剩下的整串跑一次 regex,所以一段的
+# 耗時是「取字次數 × 這一段的長度」;次數有硬上限,一段的耗時就只隨它的長度成長。
+# 沒有上限時是平方級(`sudo` 接 16000 個選項字要一分鐘上下);各迴圈各自設上限也不夠——
+# 主迴圈可剝 64 個包裝字、每個再各帶 63 個選項,相乘後一段仍可取約 8000 次字(#133 複審第 1 輪 F1)。
+# 這件事要緊是因為 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限
+# 600 秒;.asp-fact-check.md FC-016)。
+# 預算用完就不再剝,這一段當成 commit 處理(fail-closed),而且**不算帶逃生口**:前綴的
+# `ASP_SHIP_OK=1` 對這種段無效(沒剝完就不知道它後面是什麼)。正常指令離這個數很遠。
+_MAX_STEPS=64
 _SEG_OK=0
+_SEG_OVER=0   # 這一段是因為預算用完才被當成 commit(deny 訊息據此不建議無效的逃生口前綴)
 _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
-  local s="$1" v guard=0 w
-  _SEG_OK=0
+  local s="$1" v w steps=0
+  _SEG_OK=0; _SEG_OVER=0
   while :; do
-    guard=$((guard+1))
-    # 前綴剝了 64 輪還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
-    if [ "$guard" -gt 64 ]; then _SEG_OK=0; return 0; fi
+    # 預算用完還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
     s="${s#"${s%%[![:space:]]*}"}"
     case "$s" in '('*|'{'*|'!'*) s="${s:1}"; continue ;; esac
     if [[ "$s" =~ $_ASSIGN_RE ]]; then
@@ -85,6 +109,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       env)
         s="$_REST"
         while _pop_word "$s"; do
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -u|-C|-S|--unset|--chdir|--split-string) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -95,6 +120,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       sudo)
         s="$_REST"
         while _pop_word "$s"; do
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -u|-g|-h|-p|-C|-D|-R|-T|-U|--user|--group|--host|--prompt|--chdir) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -105,6 +131,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
       rtk|command|nohup|time|exec|builtin)
         w="$_W"; s="$_REST"
         while _pop_word "$s"; do
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
           case "$_W" in
             -v|-V) [ "$w" = "command" ] && return 1; s="$_REST" ;;   # `command -v git …` 是查詢，不執行
             -*) s="$_REST" ;;
@@ -121,6 +148,7 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
   [ "${w##*/}" = "git" ] || return 1
   s="$_REST"
   while _pop_word "$s"; do
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; _SEG_OVER=1; return 0; fi
     case "$_W" in
       -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
       -*) s="$_REST" ;;
@@ -141,16 +169,65 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
 # 分段用 bash 自己的字串取代，不經 sed：`sed 's/…/\n/'` 把替換字串裡的 \n 當換行是 GNU 的行為，
 # BSD sed（macOS）不保證；那裡若不換行，`git add . && git commit` 會被當成一段而放行。
 _NL=$'\n'
-_COMMIT_SEGS=0; _OK_SEGS=0
-while IFS= read -r _seg; do
-  if _segment_is_commit "$_seg"; then
-    _COMMIT_SEGS=$((_COMMIT_SEGS+1))
-    [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
-  fi
-done <<<"${COMMAND//[;&|]/$_NL}"
+_COMMIT_SEGS=0
+# Unicode 空白:hook 固定在 C locale,`[[:space:]]` 只認 ASCII;而 main 的 hook 跟著行程的 locale 走,
+# UTF-8 下把一部分 Unicode 空白也當空白。「什麼算空白」因此沒有唯一答案,而每一種答案都可能讓某
+# 道指令變成 commit(`git<全形空白>commit`),也可能讓它變成不是(`ls<空白>/usr/bin/git commit`
+# 把那個空白當字的一部分時,整個字的路徑尾段是 git)。做法:**同一道指令照三種讀法各判一次,任何
+# 一種判成 commit 就算 commit**——只會比其中任何一種更嚴,不會更鬆:
+#   1. 原樣(Unicode 空白都不是空白)= main 在 C locale 下的讀法
+#   2. glibc 的 C.UTF-8 當成空白的 15 個碼位換成 ASCII 空白 = main 在 UTF-8(glibc)下的讀法
+#      (2026-12-23 以 glibc 2.35 逐碼位量過 U+0080–U+2FFFF)
+#   3. Unicode 標準空白類(White_Space)裡 ASCII 以外的 19 個碼位全換
+#      U+0085、U+00A0、U+1680、U+2000–U+200A、U+2028、U+2029、U+202F、U+205F、U+3000
+# 換的只是判讀用的副本;交給 gate 的與量長度的仍是原字串。別的 libc 或 locale(macOS、musl、
+# en_US.UTF-8…)認的集合可能介於其間,沒有量。零寬字元(U+200B、U+FEFF)不是空白,不換。
+# 指令裡沒有這些位元組時(絕大多數)只判第一種,不多付成本。
+_UNI_SPACES_GLIBC=($'\xe1\x9a\x80' $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84'
+                   $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
+                   $'\xe2\x80\xa9' $'\xe2\x81\x9f' $'\xe3\x80\x80')
+_UNI_SPACES_EXTRA=($'\xc2\x85' $'\xc2\xa0' $'\xe2\x80\x87' $'\xe2\x80\xaf')
+# 整道指令的長度上限,**以位元組計**(本 hook 固定在 C locale,`${#COMMAND}` 數的是位元組;
+# 一個中日韓字佔 3 個位元組)。取字預算管的是一段之內;段數多時耗時仍隨長度成長(純 ASCII
+# 實測:上限以內最慢的形是 13 萬段 `a;`,約 15 到 29 秒,比線性略差),要讓最壞耗時有硬上限,
+# 長度也得有上限。超過就不分段、不判讀,整道當成一段不帶逃生口的 commit(fail-closed)。
+# **實際效果是擋,有新鮮測試痕跡也一樣**:下面把整道指令放進環境變數交給 gate,Linux 上單一
+# 環境變數超過約 128 KB 時 gate 起不來(argument list too long),那被當成沒過(別的平台的
+# 限制不同,沒有實測)。對 commit 這本來就如此(約 128 KB 起);這個上限把它擴到「不是 commit 的
+# 超長指令」。會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,出路是把內容移到檔案。
+# 前綴的 ASP_SHIP_OK=1 對這種指令無效;唯一的例外是 hook 行程自己的環境設了 ASP_SHIP_OK=1
+# (由啟動 session 的人設),那照舊放行並留 bypass 紀錄。
+_MAX_CMD_LEN=262144
+_OVER_LEN=0; _OVER_SEGS=0
+_ALL_OK=1     # 每一種讀法裡,每一段 commit 都帶 ASP_SHIP_OK=1 → 才算逃生口
+_judge_pass(){ # $1=判讀用的字串;累加 _COMMIT_SEGS / _OVER_SEGS,有任何一段 commit 不帶逃生口就把 _ALL_OK 歸零
+  local _seg
+  while IFS= read -r _seg; do
+    [ -n "$_seg" ] || continue            # 空段(連續的分隔符)不必進判讀
+    if _segment_is_commit "$_seg"; then
+      _COMMIT_SEGS=$((_COMMIT_SEGS+1))
+      [ "$_SEG_OK" = "1" ] || _ALL_OK=0
+      [ "$_SEG_OVER" = "1" ] && _OVER_SEGS=$((_OVER_SEGS+1))
+    fi
+  done <<<"${1//[;&|]/$_NL}"
+}
+if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
+  _COMMIT_SEGS=1; _OVER_LEN=1; _ALL_OK=0
+else
+  _judge_pass "$COMMAND"
+  case "$COMMAND" in
+    *$'\xc2'*|*$'\xe1'*|*$'\xe2'*|*$'\xe3'*)      # 有這幾個起始位元組才可能含 Unicode 空白
+      _JUDGE="$COMMAND"
+      for _u in "${_UNI_SPACES_GLIBC[@]}"; do _JUDGE="${_JUDGE//"$_u"/ }"; done
+      if [ "$_JUDGE" != "$COMMAND" ]; then _judge_pass "$_JUDGE"; fi
+      _JUDGE2="$_JUDGE"
+      for _u in "${_UNI_SPACES_EXTRA[@]}"; do _JUDGE2="${_JUDGE2//"$_u"/ }"; done
+      if [ "$_JUDGE2" != "$_JUDGE" ]; then _judge_pass "$_JUDGE2"; fi ;;
+  esac
+fi
 [ "$_COMMIT_SEGS" -gt 0 ] || exit 0
 _PREFIX_SHIP_OK=0
-[ "$_OK_SEGS" -eq "$_COMMIT_SEGS" ] && _PREFIX_SHIP_OK=1
+[ "$_ALL_OK" = "1" ] && _PREFIX_SHIP_OK=1
 
 # ── 解析 commit 實際所在的 git worktree 頂層（#72）──
 # worktree session 下 CLAUDE_PROJECT_DIR 常指向主工作樹 → 檢查錯 repo 的 trace/index
@@ -215,12 +292,27 @@ if [ ! -f "$GATE" ]; then
   echo "[ASP] pretooluse-ship-gate: gate 渲染物缺（$GATE），fail-open 放行" >&2
   exit 0
 fi
-if ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE" >/dev/null 2>&1; then
+_run_gate(){ # 以呼叫端原本的 locale 跑 gate(本 hook 自己固定在 C,見檔頭)
+  if [ -n "$_LC_ALL_WAS_SET" ]; then
+    LC_ALL="$_LC_ALL_ORIG" ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE"
+  else
+    env -u LC_ALL ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE"
+  fi
+}
+if _run_gate >/dev/null 2>&1; then
   write_metric pass
   exit 0
 fi
 
 # ── 無/stale 測試痕跡 → deny ──
 write_metric block
-jq -cn '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:"ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"}}'
+# 訊息照實給出路:超限的指令與段,前綴的 ASP_SHIP_OK=1 無效(見上方 _MAX_CMD_LEN、_MAX_STEPS),不建議它。
+if [ "$_OVER_LEN" = "1" ]; then
+  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 位元組（一個中文字算 3 個），不判讀內容、一律擋（有測試痕跡也一樣）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
+elif [ "$_OVER_SEGS" -gt 0 ]; then
+  _REASON="ASP commit 閘：指令裡有一段的前綴或選項太多（包裝字、賦值、選項合計約 60 個字以上），剝不完就當成 commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test，或把那一段縮短。指令前綴的 ASP_SHIP_OK=1 對這種段無效。"
+else
+  _REASON="ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"
+fi
+jq -cn --arg r "$_REASON" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
 exit 0
