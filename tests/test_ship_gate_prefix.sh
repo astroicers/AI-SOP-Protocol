@@ -156,9 +156,10 @@ fresh_ship; OUT=$(run_hook 'X=1 git commit -m x')
 denied "$OUT" && fail "前綴 + 新鮮痕跡被誤擋" || pass "前綴 + 新鮮痕跡放行"
 metric_has pass && pass "前綴 + 新鮮痕跡記 pass(修前:不留任何紀錄)" || fail "前綴形態沒有記 pass——閘沒跑"
 
-echo ""; echo "── F. 迴圈上限:剝不完就當成 commit(fail-closed),而且不得拖到逾時 ──"
+echo ""; echo "── F. 取字預算與長度上限:剝不完或太長就當成 commit(fail-closed),最壞耗時有上界 ──"
 # Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限 600 秒;.asp-fact-check.md FC-016)。
-# 剝包裝字選項與 git 全域選項的兩個內層迴圈原本沒有圈數上限、耗時平方級:夠長的指令可以把 hook 拖到逾時。
+# 主迴圈與四個內層迴圈(env / sudo / 其他包裝字的選項、git 的全域選項)共用一段 64 次的取字預算;
+# 整道指令另有 262144 字的長度上限。下面的秒數斷言量的是這台機器,門檻抓得很寬(實際見各行)。
 _rep(){ local i out=""; for ((i=0;i<$2;i++)); do out+="$1 "; done; printf '%s' "$out"; }
 must_deny "包裝字後面接 100 個選項字 + 不是 commit 的指令 → 超過上限即擋" "sudo $(_rep -x 100)git status"
 must_deny "包裝字後面接 100 個選項字 + commit"                          "sudo $(_rep -x 100)git commit -m x"
@@ -177,6 +178,55 @@ denied "$OUT" && pass "sudo + 16000 個選項字 + commit → 擋" || fail "sudo
 no_ship; _t0=$(date +%s); OUT=$(run_hook "git $(_rep --no-pager 8000)commit -m x"); _t1=$(date +%s)
 denied "$OUT" && pass "git + 8000 個全域選項 + commit → 擋" || fail "git + 8000 個全域選項 + commit 漏擋"
 [ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒;修前約 40 秒)" || fail "git + 8000 個全域選項花了 $((_t1-_t0)) 秒(上限 20)"
+
+# 預算的邊界(釘住數值;改 _MAX_STEPS 或計數方式時這幾格會紅)
+must_allow "預算邊界:sudo 接 60 個選項字 + 不是 commit 的指令 → 放行"    "sudo $(_rep -x 60)git status"
+must_deny  "預算邊界:sudo 接 61 個選項字 + 不是 commit 的指令 → 擋"      "sudo $(_rep -x 61)git status"
+must_allow "預算邊界:git 接 62 個全域選項 + 不是 commit 的子命令 → 放行" "git $(_rep --no-pager 62)status"
+must_deny  "預算邊界:git 接 63 個全域選項 + 不是 commit 的子命令 → 擋"   "git $(_rep --no-pager 63)status"
+must_allow "預算邊界:63 個賦值 + 不是 commit 的指令 → 放行"              "$(_rep A=1 63)ls"
+must_deny  "預算邊界:64 個賦值 + 不是 commit 的指令 → 擋"                "$(_rep A=1 64)ls"
+
+# 各迴圈的上限**相乘**(#133 複審第 1 輪 F1):63 個 env 各帶 63 組 `-u V`,每個迴圈單看都沒超過 64。
+# 各自設上限時這一段要取約 8000 次字——120 KB 要一百多秒、約 550 KB 就到 600 秒。共用預算後第一個
+# env 的選項還沒剝完就用完了。
+_pad(){ head -c "$1" /dev/zero | tr '\0' 'a'; }
+_MUL="$(_rep "env $(_rep '-u V' 63)" 63)"
+no_ship; _t0=$(date +%s); OUT=$(run_hook "${_MUL}git commit -m '$(_pad 100000)'"); _t1=$(date +%s)
+denied "$OUT" && pass "63 個 env 各帶 63 組選項 + commit(120 KB)→ 擋" || fail "63×63 + commit 漏擋"
+[ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒;各迴圈各自設上限時約 108 秒)" || fail "63×63 + commit(120 KB)花了 $((_t1-_t0)) 秒(上限 20)"
+no_ship; _t0=$(date +%s); OUT=$(run_hook "${_MUL}ls $(_pad 100000)"); _t1=$(date +%s)
+denied "$OUT" && pass "63 個 env 各帶 63 組選項 + 不是 commit 的指令(120 KB)→ 預算用完即擋" || fail "63×63 + ls 沒有擋"
+[ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "63×63 + ls(120 KB)花了 $((_t1-_t0)) 秒(上限 20)"
+
+# 長度上限:超過 262144 字不分段、不判讀,整道當成不帶逃生口的 commit
+no_ship; _t0=$(date +%s); OUT=$(run_hook "${_MUL}git commit -m '$(_pad 480000)'"); _t1=$(date +%s)
+denied "$OUT" && pass "63×63 + commit(500 KB,超過長度上限)→ 擋" || fail "500 KB 的 63×63 + commit 漏擋"
+[ $((_t1-_t0)) -le 10 ] && pass "…而且在 10 秒內判完(實際 $((_t1-_t0)) 秒;各迴圈各自設上限時 480 秒未結束)" || fail "500 KB 花了 $((_t1-_t0)) 秒(上限 10)"
+must_deny  "超過長度上限、不是 commit 的指令(300 KB 的 ls)→ 擋"          "ls $(_pad 300000)"
+must_allow "長度上限以內的長指令(200 KB 的 ls)→ 放行"                    "ls $(_pad 200000)"
+# 釘住現況:超過長度上限的指令**有新鮮測試痕跡也擋**。hook 把整道指令放進環境變數交給 gate,
+# 單一環境變數超過約 128 KB 時 gate 起不來(argument list too long),hook 把那當成沒過。對 commit
+# 而言這在 main 上本來就如此(約 128 KB 起);長度上限把它擴到「不是 commit 的超長指令」。
+fresh_ship; OUT=$(run_hook "ls $(_pad 300000)")
+denied "$OUT" && pass "超過長度上限 → 有新鮮測試痕跡也擋(釘住現況,見上)" || fail "超過長度上限而有新鮮痕跡時放行了——現況變了,改這一格與 hook 的註解"
+# 上限以內最慢的形(全是分隔符,二十幾萬個空段)也要判得完
+no_ship; _t0=$(date +%s); OUT=$(run_hook "$(head -c 262000 /dev/zero | tr '\0' ';')"); _rc=$?; _t1=$(date +%s)
+{ [ "$_rc" -eq 0 ] && ! denied "$OUT"; } && pass "262000 個分隔符(上限以內)→ 放行" || fail "262000 個分隔符:rc=$_rc 或被擋"
+[ $((_t1-_t0)) -le 120 ] && pass "…而且在 120 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "262000 個分隔符花了 $((_t1-_t0)) 秒(上限 120)"
+
+# 逃生口前綴對「預算用完」與「超過長度上限」的段無效:擋,而且不記 bypass(#133 複審第 1 輪 F2)
+_no_hatch(){ # $1=label $2=command
+  no_ship; local out; out=$(run_hook "$2")
+  denied "$out" && pass "逃生口前綴無效 → 擋:$1" || fail "逃生口前綴竟然放行:$1"
+  metric_has bypass && fail "不該留 bypass 紀錄:$1" || pass "…而且沒有留 bypass 紀錄:$1"
+}
+_no_hatch "sudo 接 100 個選項字"          "ASP_SHIP_OK=1 sudo $(_rep -E 100)git commit -m x"
+_no_hatch "env 接 100 個選項字"           "ASP_SHIP_OK=1 env $(_rep -i 100)git commit -m x"
+_no_hatch "command 接 100 個選項字"       "ASP_SHIP_OK=1 command $(_rep -p 100)git commit -m x"
+_no_hatch "git 接 100 個全域選項"         "ASP_SHIP_OK=1 git $(_rep --no-pager 100)commit -m x"
+_no_hatch "100 個賦值(主迴圈)"            "ASP_SHIP_OK=1 $(_rep A=1 100)git commit -m x"
+_no_hatch "超過長度上限的 commit"         "ASP_SHIP_OK=1 git commit -m '$(_pad 300000)'"
 
 echo ""; echo "── E. 已知沒有攔的形態(釘住現況;補上時這幾條會紅,提醒改紀錄) ──"
 must_allow "sh -c 包起來(已知缺口)"     'sh -c "git commit -m x"'

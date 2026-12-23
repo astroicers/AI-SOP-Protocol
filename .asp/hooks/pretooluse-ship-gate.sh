@@ -43,6 +43,8 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""' 2>/dev/null) 
 # 逃生口寫在指令前綴（`ASP_SHIP_OK=1 git commit …`）時，那個賦值在指令字串裡、不在本 hook 的環境裡。
 # 修前它是靠上面那條 regex 漏接而放行的，不留 bypass 紀錄；現在由這裡認出來，交給下方的逃生口段留痕。
 # 一道指令裡有多段 commit 時，每一段都要帶 ASP_SHIP_OK=1 才算逃生口。
+# 前綴或選項多到用完取字預算的段(見 _MAX_STEPS)一律當成不帶逃生口的 commit——那種段前綴的
+# ASP_SHIP_OK=1 無效,出路是先跑測試留痕或把指令縮短。
 # regex 裡的引號用變數帶進去:GNU 的 ERE 把 \' 當成「字串結尾」,不能用反斜線跳脫引號。
 _SQ="'"; _DQ='"'
 _QWORD="(${_SQ}[^${_SQ}]*${_SQ}|${_DQ}[^${_DQ}]*${_DQ}|[^[:space:]${_SQ}${_DQ}])"
@@ -63,20 +65,23 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
   fi
   _W=""; _REST=""; return 1
 }
-# 內層迴圈(包裝字的選項、git 的全域選項)的圈數上限。每剝一個字都要對剩下的整串跑一次 regex,
-# 沒有上限的話耗時是平方級:`sudo` 接 16000 個選項字要四十幾秒,再長就會撞上 hook 的時限——
-# 而 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限 600 秒;
-# .asp-fact-check.md FC-016)。超過上限就不再剝,這一段當成 commit 處理(fail-closed),
-# 與主迴圈的 64 圈同一個做法。正常指令的選項數離 64 很遠。
-_MAX_OPTS=64
+# 一段指令的**取字預算**:主迴圈每一圈、四個內層迴圈(env / sudo / 其他包裝字的選項、git 的
+# 全域選項)每取一個字,都從同一個計數扣。每取一個字都要對剩下的整串跑一次 regex,所以一段的
+# 耗時是「取字次數 × 這一段的長度」;次數有硬上限,整道指令的耗時就只隨長度線性成長。
+# 沒有上限時是平方級(`sudo` 接 16000 個選項字要一分鐘上下);各迴圈各自設上限也不夠——
+# 主迴圈可剝 64 個包裝字、每個再各帶 63 個選項,相乘後一段仍可取約 8000 次字(#133 複審第 1 輪 F1)。
+# 這件事要緊是因為 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限
+# 600 秒;.asp-fact-check.md FC-016)。
+# 預算用完就不再剝,這一段當成 commit 處理(fail-closed),而且**不算帶逃生口**:前綴的
+# `ASP_SHIP_OK=1` 對這種段無效(沒剝完就不知道它後面是什麼)。正常指令離這個數很遠。
+_MAX_STEPS=64
 _SEG_OK=0
 _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG_OK（這一段前綴帶 ASP_SHIP_OK=1 與否）
-  local s="$1" v guard=0 w opts=0
+  local s="$1" v w steps=0
   _SEG_OK=0
   while :; do
-    guard=$((guard+1))
-    # 前綴剝了 64 輪還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
-    if [ "$guard" -gt 64 ]; then _SEG_OK=0; return 0; fi
+    # 預算用完還沒剝完——不猜，當成 commit 處理（fail-closed；正常指令到不了這裡）
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
     s="${s#"${s%%[![:space:]]*}"}"
     case "$s" in '('*|'{'*|'!'*) s="${s:1}"; continue ;; esac
     if [[ "$s" =~ $_ASSIGN_RE ]]; then
@@ -90,9 +95,8 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
     case "$_W" in
       env)
         s="$_REST"
-        opts=0
         while _pop_word "$s"; do
-          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -u|-C|-S|--unset|--chdir|--split-string) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -102,9 +106,8 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
         continue ;;
       sudo)
         s="$_REST"
-        opts=0
         while _pop_word "$s"; do
-          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -u|-g|-h|-p|-C|-D|-R|-T|-U|--user|--group|--host|--prompt|--chdir) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
             -*) s="$_REST" ;;
@@ -114,9 +117,8 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
         continue ;;
       rtk|command|nohup|time|exec|builtin)
         w="$_W"; s="$_REST"
-        opts=0
         while _pop_word "$s"; do
-          opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
+          steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
           case "$_W" in
             -v|-V) [ "$w" = "command" ] && return 1; s="$_REST" ;;   # `command -v git …` 是查詢，不執行
             -*) s="$_REST" ;;
@@ -132,9 +134,8 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
   w="${_W//[\"\'\\]/}"
   [ "${w##*/}" = "git" ] || return 1
   s="$_REST"
-  opts=0
   while _pop_word "$s"; do
-    opts=$((opts+1)); if [ "$opts" -gt "$_MAX_OPTS" ]; then _SEG_OK=0; return 0; fi
+    steps=$((steps+1)); if [ "$steps" -gt "$_MAX_STEPS" ]; then _SEG_OK=0; return 0; fi
     case "$_W" in
       -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env) s="$_REST"; _pop_word "$s" && s="$_REST" ;;
       -*) s="$_REST" ;;
@@ -156,12 +157,25 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
 # BSD sed（macOS）不保證；那裡若不換行，`git add . && git commit` 會被當成一段而放行。
 _NL=$'\n'
 _COMMIT_SEGS=0; _OK_SEGS=0
-while IFS= read -r _seg; do
-  if _segment_is_commit "$_seg"; then
-    _COMMIT_SEGS=$((_COMMIT_SEGS+1))
-    [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
-  fi
-done <<<"${COMMAND//[;&|]/$_NL}"
+# 整道指令的長度上限。取字預算讓耗時只隨長度線性成長,但線性仍沒有上界(實測每 MB 約十幾秒,
+# 段數多時更久);要讓最壞耗時有硬上限,長度也得有上限。超過就不分段、不判讀,整道當成一段
+# 不帶逃生口的 commit(fail-closed)。**實際效果是一律擋,有新鮮測試痕跡也一樣**:下面把整道
+# 指令放進環境變數交給 gate,單一環境變數超過約 128 KB 時 gate 起不來(argument list too long),
+# 那被當成沒過。對 commit 這本來就如此(約 128 KB 起);這個上限把它擴到「不是 commit 的超長
+# 指令」。262144 字遠超過正常指令;會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,
+# 出路是把內容移到檔案。前綴的 ASP_SHIP_OK=1 對這種指令無效。
+_MAX_CMD_LEN=262144
+if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
+  _COMMIT_SEGS=1
+else
+  while IFS= read -r _seg; do
+    [ -n "$_seg" ] || continue            # 空段(連續的分隔符)不必進判讀
+    if _segment_is_commit "$_seg"; then
+      _COMMIT_SEGS=$((_COMMIT_SEGS+1))
+      [ "$_SEG_OK" = "1" ] && _OK_SEGS=$((_OK_SEGS+1))
+    fi
+  done <<<"${COMMAND//[;&|]/$_NL}"
+fi
 [ "$_COMMIT_SEGS" -gt 0 ] || exit 0
 _PREFIX_SHIP_OK=0
 [ "$_OK_SEGS" -eq "$_COMMIT_SEGS" ] && _PREFIX_SHIP_OK=1
