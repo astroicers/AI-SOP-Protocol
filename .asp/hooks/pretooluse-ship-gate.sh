@@ -12,6 +12,15 @@
 
 set -uo pipefail
 
+# ── 字串處理固定在 C locale(#133 複審第 2 輪)──
+# bash 在 UTF-8 locale 下對「含多位元組字元的長字串」做全域取代(`${x//…/…}`)是平方級:
+# `git commit -m x;` 加 262000 個分號、結尾一個中文字,UTF-8 下 524 秒才判完,C 下不到 2 秒
+# (複審實測)。hook 逾時不擋(見下方 _MAX_STEPS 的註解),所以這是繞過面。固定 C locale 之後
+# 字串一律逐位元組處理:切段、取字、regex 用到的都是 ASCII 字元類,判定不變;長度以位元組計。
+# 原本的 locale 存起來,交給 gate 時還它(gate 與它的檢查不該因此換 locale)。
+_LC_ALL_WAS_SET="${LC_ALL+x}"; _LC_ALL_ORIG="${LC_ALL-}"
+export LC_ALL=C
+
 # ── fail-open：jq 缺 → 放行（defer），強制力讓位於可用性 ──
 command -v jq >/dev/null 2>&1 || { echo "[ASP] pretooluse-ship-gate: jq 缺，fail-open 放行" >&2; exit 0; }
 
@@ -67,7 +76,7 @@ _pop_word(){ # $1=字串 → _W=第一個 shell 字（保留引號）、_REST=�
 }
 # 一段指令的**取字預算**:主迴圈每一圈、四個內層迴圈(env / sudo / 其他包裝字的選項、git 的
 # 全域選項)每取一個字,都從同一個計數扣。每取一個字都要對剩下的整串跑一次 regex,所以一段的
-# 耗時是「取字次數 × 這一段的長度」;次數有硬上限,整道指令的耗時就只隨長度線性成長。
+# 耗時是「取字次數 × 這一段的長度」;次數有硬上限,一段的耗時就只隨它的長度成長。
 # 沒有上限時是平方級(`sudo` 接 16000 個選項字要一分鐘上下);各迴圈各自設上限也不夠——
 # 主迴圈可剝 64 個包裝字、每個再各帶 63 個選項,相乘後一段仍可取約 8000 次字(#133 複審第 1 輪 F1)。
 # 這件事要緊是因為 Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限
@@ -158,13 +167,16 @@ _segment_is_commit(){ # $1=一段指令；是 git commit → 回 0，並設 _SEG
 # BSD sed（macOS）不保證；那裡若不換行，`git add . && git commit` 會被當成一段而放行。
 _NL=$'\n'
 _COMMIT_SEGS=0; _OK_SEGS=0
-# 整道指令的長度上限。取字預算讓耗時只隨長度線性成長,但線性仍沒有上界(實測每 MB 約十幾秒,
-# 段數多時更久);要讓最壞耗時有硬上限,長度也得有上限。超過就不分段、不判讀,整道當成一段
-# 不帶逃生口的 commit(fail-closed)。**實際效果是一律擋,有新鮮測試痕跡也一樣**:下面把整道
-# 指令放進環境變數交給 gate,單一環境變數超過約 128 KB 時 gate 起不來(argument list too long),
-# 那被當成沒過。對 commit 這本來就如此(約 128 KB 起);這個上限把它擴到「不是 commit 的超長
-# 指令」。262144 字遠超過正常指令;會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,
-# 出路是把內容移到檔案。前綴的 ASP_SHIP_OK=1 對這種指令無效。
+# 整道指令的長度上限,**以位元組計**(本 hook 固定在 C locale,`${#COMMAND}` 數的是位元組;
+# 一個中日韓字佔 3 個位元組)。取字預算管的是一段之內;段數多時耗時仍隨長度成長(純 ASCII
+# 實測:上限以內最慢的形是 13 萬段 `a;`,約 15 到 29 秒,比線性略差),要讓最壞耗時有硬上限,
+# 長度也得有上限。超過就不分段、不判讀,整道當成一段不帶逃生口的 commit(fail-closed)。
+# **實際效果是擋,有新鮮測試痕跡也一樣**:下面把整道指令放進環境變數交給 gate,Linux 上單一
+# 環境變數超過約 128 KB 時 gate 起不來(argument list too long),那被當成沒過(別的平台的
+# 限制不同,沒有實測)。對 commit 這本來就如此(約 128 KB 起);這個上限把它擴到「不是 commit 的
+# 超長指令」。會碰到的是把大檔內容直接寫在指令字串裡(heredoc)的情形,出路是把內容移到檔案。
+# 前綴的 ASP_SHIP_OK=1 對這種指令無效;唯一的例外是 hook 行程自己的環境設了 ASP_SHIP_OK=1
+# (由啟動 session 的人設),那照舊放行並留 bypass 紀錄。
 _MAX_CMD_LEN=262144
 _OVER_LEN=0; _OVER_SEGS=0
 if [ "${#COMMAND}" -gt "$_MAX_CMD_LEN" ]; then
@@ -246,7 +258,14 @@ if [ ! -f "$GATE" ]; then
   echo "[ASP] pretooluse-ship-gate: gate 渲染物缺（$GATE），fail-open 放行" >&2
   exit 0
 fi
-if ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE" >/dev/null 2>&1; then
+_run_gate(){ # 以呼叫端原本的 locale 跑 gate(本 hook 自己固定在 C,見檔頭)
+  if [ -n "$_LC_ALL_WAS_SET" ]; then
+    LC_ALL="$_LC_ALL_ORIG" ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE"
+  else
+    env -u LC_ALL ASP_GATE_HOME="$ASP_HOME" ASP_GATE_PROJ="$PROJ" ASP_GATE_COMMAND="$COMMAND" bash "$GATE"
+  fi
+}
+if _run_gate >/dev/null 2>&1; then
   write_metric pass
   exit 0
 fi
@@ -255,9 +274,9 @@ fi
 write_metric block
 # 訊息照實給出路:超限的指令與段,前綴的 ASP_SHIP_OK=1 無效(見上方 _MAX_CMD_LEN、_MAX_STEPS),不建議它。
 if [ "$_OVER_LEN" = "1" ]; then
-  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 字，不判讀內容、一律擋（有測試痕跡也一樣）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
+  _REASON="ASP commit 閘：指令超過 ${_MAX_CMD_LEN} 位元組（一個中文字算 3 個），不判讀內容、一律擋（有測試痕跡也一樣）。請把內容寫到檔案再執行（例如 git commit -F <檔>、gh pr create --body-file <檔>、把 heredoc 的內容先寫成檔）。指令前綴的 ASP_SHIP_OK=1 對超長指令無效。"
 elif [ "$_OVER_SEGS" -gt 0 ]; then
-  _REASON="ASP commit 閘：指令裡有一段的前綴或選項太多（包裝字、賦值、選項合計超過 ${_MAX_STEPS} 個字），剝不完就當成 commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test，或把那一段縮短。指令前綴的 ASP_SHIP_OK=1 對這種段無效。"
+  _REASON="ASP commit 閘：指令裡有一段的前綴或選項太多（包裝字、賦值、選項合計約 60 個字以上），剝不完就當成 commit，而 commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test，或把那一段縮短。指令前綴的 ASP_SHIP_OK=1 對這種段無效。"
 else
   _REASON="ASP commit 閘：commit 前未見新鮮測試痕跡（.asp-test-result.json）。請先跑 /asp-ship 或 make test 再 commit；若確認要跳過，用 ASP_SHIP_OK=1 git commit ...（會留 bypass 遙測）。"
 fi

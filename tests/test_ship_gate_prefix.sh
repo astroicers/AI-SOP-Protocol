@@ -159,7 +159,7 @@ metric_has pass && pass "前綴 + 新鮮痕跡記 pass(修前:不留任何紀錄
 echo ""; echo "── F. 取字預算與長度上限:剝不完或太長就當成 commit(fail-closed),最壞耗時有上界 ──"
 # Claude Code 的 PreToolUse command hook 逾時後**不擋**工具呼叫(預設時限 600 秒;.asp-fact-check.md FC-016)。
 # 主迴圈與四個內層迴圈(env / sudo / 其他包裝字的選項、git 的全域選項)共用一段 64 次的取字預算;
-# 整道指令另有 262144 字的長度上限。下面的秒數斷言量的是這台機器,門檻抓得很寬(實際見各行)。
+# 整道指令另有 262144 位元組的長度上限。下面的秒數斷言量的是這台機器,門檻抓得很寬(實際見各行)。
 _rep(){ local i out=""; for ((i=0;i<$2;i++)); do out+="$1 "; done; printf '%s' "$out"; }
 must_deny "包裝字後面接 100 個選項字 + 不是 commit 的指令 → 超過上限即擋" "sudo $(_rep -x 100)git status"
 must_deny "包裝字後面接 100 個選項字 + commit"                          "sudo $(_rep -x 100)git commit -m x"
@@ -199,7 +199,7 @@ no_ship; _t0=$(date +%s); OUT=$(run_hook "${_MUL}ls $(_pad 100000)"); _t1=$(date
 denied "$OUT" && pass "63 個 env 各帶 63 組選項 + 不是 commit 的指令(120 KB)→ 預算用完即擋" || fail "63×63 + ls 沒有擋"
 [ $((_t1-_t0)) -le 20 ] && pass "…而且在 20 秒內判完(實際 $((_t1-_t0)) 秒)" || fail "63×63 + ls(120 KB)花了 $((_t1-_t0)) 秒(上限 20)"
 
-# 長度上限:超過 262144 字不分段、不判讀,整道當成不帶逃生口的 commit
+# 長度上限:超過 262144 位元組不分段、不判讀,整道當成不帶逃生口的 commit
 no_ship; _t0=$(date +%s); OUT=$(run_hook "${_MUL}git commit -m '$(_pad 480000)'"); _t1=$(date +%s)
 denied "$OUT" && pass "63×63 + commit(500 KB,超過長度上限)→ 擋" || fail "500 KB 的 63×63 + commit 漏擋"
 [ $((_t1-_t0)) -le 10 ] && pass "…而且在 10 秒內判完(實際 $((_t1-_t0)) 秒;各迴圈各自設上限時 480 秒未結束)" || fail "500 KB 花了 $((_t1-_t0)) 秒(上限 10)"
@@ -228,13 +228,42 @@ _no_hatch "git 接 100 個全域選項"         "ASP_SHIP_OK=1 git $(_rep --no-p
 _no_hatch "100 個賦值(主迴圈)"            "ASP_SHIP_OK=1 $(_rep A=1 100)git commit -m x"
 _no_hatch "超過長度上限的 commit"         "ASP_SHIP_OK=1 git commit -m '$(_pad 300000)'"
 
+# 非 ASCII:bash 在 UTF-8 locale 下對含多位元組字元的長字串做全域取代是平方級(#133 複審第 2 輪)。
+# `git commit -m x;` 加 N 個分號、結尾一個中文字:hook 沒有固定 locale 時 N=65000 要 34 秒、
+# N=262000 要 524 秒(複審實測,離 600 秒的時限只剩一成多)。hook 開頭固定 LC_ALL=C 之後與 locale 無關。
+# 這裡明確把 hook 行程的 locale 設成 UTF-8 再量——測試環境自己的 locale 不一定是。
+run_hook_utf8(){ # $1=command;hook 行程在 UTF-8 locale 下
+  printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
+    "$(printf '%s' "$1" | jq -Rs .)" "$PROJ" \
+    | env -u ASP_SHIP_OK LC_ALL=C.UTF-8 LANG=C.UTF-8 CLAUDE_PROJECT_DIR="$PROJ" ASP_METRICS_FILE="$METRICS" bash "$HOOK"
+}
+_semis(){ head -c "$1" /dev/zero | tr '\0' ';'; }
+if [ "$(LC_ALL=C.UTF-8 bash -c 'x=中; echo ${#x}' 2>/dev/null)" = "1" ]; then
+  no_ship; _t0=$(date +%s); OUT=$(run_hook_utf8 "git commit -m x;$(_semis 65000)中"); _t1=$(date +%s)
+  denied "$OUT" && pass "UTF-8 locale:commit + 65000 個分號 + 結尾一個中文字 → 擋" || fail "UTF-8 locale:commit + 65000 個分號 + 中文字 漏擋"
+  [ $((_t1-_t0)) -le 10 ] && pass "…而且在 10 秒內判完(實際 $((_t1-_t0)) 秒;沒有固定 locale 時約 34 秒)" || fail "UTF-8 locale、65000 個分號花了 $((_t1-_t0)) 秒(上限 10)"
+  no_ship; _t0=$(date +%s); OUT=$(run_hook_utf8 "git commit -m x;$(_semis 262000)中"); _t1=$(date +%s)
+  denied "$OUT" && pass "UTF-8 locale:commit + 262000 個分號 + 結尾一個中文字 → 擋" || fail "UTF-8 locale:commit + 262000 個分號 + 中文字 漏擋"
+  [ $((_t1-_t0)) -le 60 ] && pass "…而且在 60 秒內判完(實際 $((_t1-_t0)) 秒;沒有固定 locale 時 524 秒)" || fail "UTF-8 locale、262000 個分號花了 $((_t1-_t0)) 秒(上限 60)"
+  # 判定不因固定 C locale 而變:中日韓字出現在各個位置
+  no_ship; OUT=$(run_hook_utf8 "X=中文 git commit -m '修正:中文訊息'")
+  denied "$OUT" && pass "UTF-8 locale:賦值與訊息含中文的 commit → 擋" || fail "UTF-8 locale:含中文的 commit 漏擋"
+  no_ship; OUT=$(run_hook_utf8 "echo '中文;不是指令' && ls 目錄"); _rc=$?
+  { [ "$_rc" -eq 0 ] && ! denied "$OUT"; } && pass "UTF-8 locale:含中文、不是 commit 的指令 → 放行" || fail "UTF-8 locale:含中文的非 commit 指令被擋或非零退出($_rc)"
+  # 長度上限以位元組計:90000 個中文字是 9 萬字、27 萬位元組 → 超過上限
+  no_ship; R=$(jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$(run_hook_utf8 "ls $(head -c 90000 /dev/zero | tr '\0' 'x' | sed 's/x/中/g')")")
+  [[ "$R" == *"超過 262144 位元組"* ]] && pass "長度上限以位元組計:9 萬個中文字(27 萬位元組)→ 擋,訊息寫位元組" || fail "9 萬個中文字沒有照位元組上限擋:$R"
+else
+  echo "  ⏭  沒有 C.UTF-8 locale,略過非 ASCII 的六格"
+fi
+
 # deny 訊息照實給出路:超限時不建議對它無效的逃生口前綴;一般的 commit 照舊建議
 _reason(){ jq -r '.hookSpecificOutput.permissionDecisionReason // ""' <<<"$1"; }
 no_ship; R=$(_reason "$(run_hook "ls $(_pad 300000)")")
-[[ "$R" == *"指令超過 262144 字"* && "$R" == *"寫到檔案再執行"* ]] && pass "超過長度上限的訊息說明長度與出路(寫到檔案)" || fail "超過長度上限的訊息不對:$R"
+[[ "$R" == *"指令超過 262144 位元組"* && "$R" == *"寫到檔案再執行"* ]] && pass "超過長度上限的訊息說明長度與出路(寫到檔案)" || fail "超過長度上限的訊息不對:$R"
 [[ "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"ASP_SHIP_OK=1 對超長指令無效"* ]] && pass "…而且不建議逃生口前綴,並說明它無效" || fail "超過長度上限的訊息仍建議逃生口前綴:$R"
 no_ship; R=$(_reason "$(run_hook "sudo $(_rep -x 100)git status")")
-[[ "$R" == *"超過 64 個字"* && "$R" == *"縮短"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"對這種段無效"* ]] && pass "預算用完的訊息說明原因與出路,不建議逃生口前綴" || fail "預算用完的訊息不對:$R"
+[[ "$R" == *"前綴或選項太多"* && "$R" == *"縮短"* && "$R" != *"用 ASP_SHIP_OK=1 git commit"* && "$R" == *"對這種段無效"* ]] && pass "預算用完的訊息說明原因與出路,不建議逃生口前綴" || fail "預算用完的訊息不對:$R"
 no_ship; R=$(_reason "$(run_hook "git commit -m x")")
 [[ "$R" == *"用 ASP_SHIP_OK=1 git commit"* && "$R" != *"無效"* ]] && pass "一般 commit 的訊息照舊(仍建議逃生口前綴)" || fail "一般 commit 的訊息變了:$R"
 
