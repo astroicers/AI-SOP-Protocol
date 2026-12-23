@@ -127,11 +127,11 @@ expect_deny "N14" "FOO=bar git reset --hard"             # VAR=val 前綴須跳�
 echo ""; echo "════ 邊界（B1-B9）════"
 expect_defer "B1" 'git log --grep="reset --hard"'        # 字串內（引號感知）
 expect_defer "B2" 'git commit -m "wip: git reset --hard notes"'  # 引號內危險字串
-expect_defer "B5" "git push --force"                     # 既有層職責，本 hook 不重複
+expect_deny  "B5" "git push --force"                     # 2026-12 起由檢查本體擋（上游 git-guard 第十類 push；原為「既有層職責，本 hook 不重複」而 defer）
 expect_defer "B6" "git reset --har"                      # 長選項前綴補全（已知漏擋釘樁）
 expect_defer "B7" 'git commit -m "$(git reset --hard)"'  # 命令替換內巢狀（已知漏擋釘樁）
 expect_defer "B8a" '\git reset --hard'                   # 反斜線包裝前綴（已知漏擋釘樁）
-expect_defer "B8b" "env git reset --hard"                # env 包裝（首 token 非 git）
+expect_deny  "B8b" "env git reset --hard"                # 2026-12 起包裝前綴會被剝掉再判（上游 GG-SEC-02；原為已知漏擋而 defer）
 expect_defer "B9" "git checkout f2.txt"                  # 單 positional 為已追蹤檔（已知漏擋釘樁）
 
 echo ""; echo "════ R（redirect 剝除）：shell redirect 不得算 positional（OB-02 over-block 修復）════"
@@ -172,6 +172,43 @@ if command -v jq >/dev/null 2>&1 && [ -x "$FAKEBIN/bash" ]; then
 else
   pass "B3：SKIP（環境限制）"
 fi
+
+echo ""; echo "── V. git-guard.sh 重新 vendoring 到 asp-ng v1.1.12 之後新增的判定（asp-ng#1912）──"
+# 第十類：push（強制、刪遠端分支、直推受保護分支）
+expect_deny  "V1a" "git push -f origin feat/x"
+expect_deny  "V1b" "git push origin +feat/x"
+expect_deny  "V1c" "git push origin main"
+expect_deny  "V1d" "git push origin HEAD:main"
+expect_deny  "V1e" "git push origin --delete feat/x"
+expect_deny  "V1f" "git push origin :feat/x"
+expect_deny  "V1g" "git push --mirror"
+expect_deny  "V1h" "git push --prune origin"
+# 第十一類：hook 繞過
+expect_deny  "V2a" "git commit --no-verify -m x"
+expect_deny  "V2b" "git commit -n -m x"
+expect_deny  "V2c" "git push --no-verify"
+expect_deny  "V2d" "git -c core.hooksPath=/dev/null commit -m x"
+expect_deny  "V2e" "git config core.hooksPath /dev/null"
+# 包裝前綴剝離
+expect_deny  "V3a" "rtk git reset --hard"
+expect_deny  "V3b" "sudo git reset --hard"
+expect_deny  "V3c" "rtk git push --force"
+# 本 repo 日常會用、不得被新版誤攔的
+expect_defer "V4a" "git push"
+expect_defer "V4b" "git push -u origin feat/x"
+expect_defer "V4c" "git push origin asp/123-foo"
+expect_defer "V4d" "git push --force-with-lease"
+expect_defer "V4e" "git push --force-with-lease origin feat/x"
+expect_defer "V4f" "git push origin v1.2.3"
+expect_defer "V4g" "git push --tags"
+expect_defer "V4h" "git commit -m x"
+expect_defer "V4i" "git commit --amend --no-edit"
+expect_defer "V4j" "git rebase origin/main"
+expect_defer "V4k" "git fetch --prune"
+expect_defer "V4l" "rtk git status"
+expect_defer "V4m" "rtk git push -u origin feat/x"
+expect_defer "V4n" "git merge --no-ff feat/x"
+expect_defer "V4o" "git config user.name x"
 
 echo ""
 echo "════════════════════════════════"
