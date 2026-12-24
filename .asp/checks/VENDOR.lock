@@ -6,6 +6,7 @@
 #            補第五欄 ref(上游 2026-09-30 起缺它判紅);vendor-verify.sh 重新 vendoring 到 v1.1.12(asp-ng#1904)。
 #            adr-draft.sh 內容未動,ref 是上游內容與記錄的 sha256 相符的最早一個 tag(v0.38.0 到 v1.0.19 內容都相同)。
 # 2026-12-22:git-guard.sh 重新 vendoring 到 v1.1.12(asp-ng#1912 的裁定:加嚴的這一支換,adr-draft.sh 會少擋、先不換)。
-git-guard.sh Aries-Crew/asp-ng .asp/checks/git-guard.sh 04e7a16874f56b7a7aff4bcac44565afe9fca923a9986d6f0369939700be6d54 v1.1.12
+# 2026-12-23:git-guard.sh 重新 vendoring 到 v1.1.13(asp-ng#1928 的 bash 3.2 修正:轉小寫不再用 bash 4 的語法;沒有 tr、或 bash 低於 3.2 時判紅)。
+git-guard.sh Aries-Crew/asp-ng .asp/checks/git-guard.sh fe4654f2db94443d270d725574b4b27194908771274fbd7860c1ab8ce0cc5557 v1.1.13
 adr-draft.sh Aries-Crew/asp-ng .asp/checks/adr-draft.sh f27c53c2360ca455290ee1434a7f60ce00bc1b30da3f2b03294a78f6e217f384 v0.38.0
 vendor-verify.sh Aries-Crew/asp-ng .asp/checks/vendor-verify.sh 43099717701b18f1b933a0b186af4cb5213d6e53ef81105d0f983b41f7065564 v1.1.12

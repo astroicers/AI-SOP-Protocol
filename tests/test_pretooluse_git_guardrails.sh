@@ -210,8 +210,130 @@ expect_defer "V4m" "rtk git push -u origin feat/x"
 expect_defer "V4n" "git merge --no-ff feat/x"
 expect_defer "V4o" "git config user.name x"
 
+echo ""; echo "── W. git-guard.sh 重新 vendoring 到 asp-ng v1.1.13 之後的判定（asp-ng#1912、asp-ng#1928）──"
+# v1.1.12 → v1.1.13 的差異只有一件:三處 `${k,,}`(bash 4 才有的轉小寫)換成 `tr`,
+# 外加兩道「環境不對就判紅」的守衛。bash 4 以上的日常判定不變;變的是下面三種環境。
+CHECK="$ASP_ROOT/.asp/checks/git-guard.sh"
+
+# W1:設定鍵不分大小寫(轉小寫那條路換了實作,結果不得變)
+expect_deny  "W1a" "git -c CORE.HOOKSPATH=/tmp/x commit -m x"
+expect_deny  "W1b" "git -c Core.HooksPath=/tmp/x push"
+expect_deny  "W1c" "git config CORE.hooksPath /tmp/x"
+expect_defer "W1d" "git -c user.name=x commit -m x"
+expect_defer "W1e" "git -c core.hooksPath=/dev/null status"
+# 三處轉小寫的第二處(子命令名不可信的鍵):大寫的 alias.* / help.autocorrect 也要認得,
+# 於是 `-n` 當成 commit 的 `-n`。對照組是不相干的鍵。
+expect_deny  "W1f" "git -c ALIAS.ci=commit ci -n -m x"
+expect_deny  "W1g" "git -c HELP.AUTOCORRECT=1 comit -n -m x"
+expect_defer "W1h" "git -c user.name=x ci -n -m x"
+
+# W2:PATH 裡沒有 tr → 檢查本體回 1(修前轉小寫是內建、不會失敗;現在轉不了就判紅,
+#     不帶著一個失效的謂詞往下判)。hook 的契約把 1 當命中,所以這種環境下**每一道**
+#     Bash 指令都會被 deny——fail-closed,逃生口仍是 ASP_GIT_OK=1。
+NOTR="$TEST_DIR/no-tr-bin"; mkdir -p "$NOTR"
+for t in bash jq cat dirname date basename mkdir grep; do
+  src="$(command -v "$t" 2>/dev/null)" && ln -sf "$src" "$NOTR/$t"
+done
+rc=0; out=$(PATH="$NOTR" bash "$CHECK" "git status" 2>&1) || rc=$?
+[ "$rc" -eq 1 ] && pass "W2a：沒有 tr → 檢查本體 exit 1" || fail "W2a：沒有 tr 應 exit 1，得 $rc — $out"
+grep -q "轉小寫自檢失敗" <<<"$out" && pass "W2b：訊息說得出是 tr" || fail "W2b：訊息沒有說是轉小寫自檢 — $out"
+rm -f "$METRICS"
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | PATH="$NOTR" ASP_METRICS_FILE="$METRICS" bash "$HOOK")
+denied "$out" && pass "W2c：沒有 tr → hook 對任何指令都 deny（fail-closed）" || fail "W2c：沒有 tr 時 hook 應 deny"
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | PATH="$NOTR" ASP_GIT_OK=1 ASP_METRICS_FILE="$METRICS" bash "$HOOK")
+denied "$out" && fail "W2d：ASP_GIT_OK=1 應仍是逃生口" || pass "W2d：沒有 tr 時 ASP_GIT_OK=1 仍放行"
+
+# W3:bash 版本下限。下限變數只能把門檻往上調(測試用),調不低。
+rc=0; out=$(ASP_GIT_GUARD_MIN_BASH_MAJOR=99 bash "$CHECK" "git status" 2>&1) || rc=$?
+[ "$rc" -eq 1 ] && grep -q "需要 bash" <<<"$out" && pass "W3a：bash 低於下限 → exit 1 並說明" || fail "W3a：應 exit 1 並說明，得 $rc — $out"
+# W3b–W3f:下限**調不低**。在本機的 bash(遠高於 3.2)上跑整支檢查驗不到這一點——把
+#   下限調成 1 與不調,結果一樣是放行(複審第 2 輪:把那一段改成「有設就採」,原本的
+#   兩格照綠)。所以把檢查本體算下限的那一段抽出來單獨執行,直接讀它算出的值
+#   (上游 tests/test_git_guard_bash32.py 同一個做法)。
+floor_block=$(sed -n '/^_MIN_BASH_MAJOR=3$/,/^esac$/p' "$CHECK")
+floor_of() { # $1 = 下限變數的值;印出「主版.次版」
+  ( [ "$1" = "__unset__" ] && unset ASP_GIT_GUARD_MIN_BASH_MAJOR || export ASP_GIT_GUARD_MIN_BASH_MAJOR="$1"
+    eval "$floor_block" 2>&1; echo "$_MIN_BASH_MAJOR.$_MIN_BASH_MINOR" )
+}
+[ -n "$floor_block" ] && grep -q 'ASP_GIT_GUARD_MIN_BASH_MAJOR' <<<"$floor_block" \
+  && pass "W3b：抽得到算下限的那一段" || fail "W3b：檢查本體裡找不到算下限的那一段（上游改寫了?這一節要重看）"
+check_floor() { # $1=label $2=變數值 $3=期望 $4=說明
+  local got; got=$(floor_of "$2")
+  [ "$got" = "$3" ] && pass "$1：$4 → 下限 $got" || fail "$1：$4,期望 $3,得 $got"
+}
+check_floor "W3c" "__unset__"   "3.2"         "沒設"
+check_floor "W3d" "1"           "3.2"         "設成 1（比內建下限小）不採"
+check_floor "W3e" "abc"         "3.2"         "不是數字不採"
+check_floor "W3f" "3"           "3.2"         "等於內建主版不採（次版不被歸零）"
+check_floor "W3g" "99"          "99.0"        "往上調才採"
+check_floor "W3h" "12345678901" "999999999.0" "位數多到比不了 → 當成比任何 bash 都新"
+
+# W4:真的在 bash 3.2 上跑(macOS 的系統 bash)。修前帶 -c 的指令在 3.2 上是
+#     bad substitution 而整段放行(asp-ng#1928)。需要 docker 與釘住的映像;沒有就略過。
+BASH32_IMAGE="bash@sha256:cf0cad9724a4ef6abc3a94e83bb3b7622770ed3063f4a4827339c0ab62d2b643"
+W4_SKIPPED=0
+if command -v docker >/dev/null 2>&1 && docker image inspect "$BASH32_IMAGE" >/dev/null 2>&1; then
+  in32() { docker run --rm -i --network none "$BASH32_IMAGE" bash -s -- "$1" < "$CHECK"; }
+  ver=$(docker run --rm --network none "$BASH32_IMAGE" bash -c 'echo $BASH_VERSION' 2>/dev/null)
+  case "$ver" in 3.2.*) pass "W4：映像裡是 bash $ver" ;; *) fail "W4：映像裡不是 bash 3.2（$ver）" ;; esac
+  rc=0; out=$(in32 "git -c core.hooksPath=/tmp/x commit -m x" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4a：bash 3.2 上 -c core.hooksPath 被擋" || fail "W4a：bash 3.2 上應擋，得 $rc — $out"
+  rc=0; out=$(in32 "git -c CORE.HOOKSPATH=/tmp/x push" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4b：bash 3.2 上大寫的鍵也被擋" || fail "W4b：得 $rc — $out"
+  grep -q "bad substitution" <<<"$out" && fail "W4c：bash 3.2 上還有 bad substitution" || pass "W4c：bash 3.2 上沒有 bad substitution"
+  rc=0; in32 "git status" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && pass "W4d：bash 3.2 上無害指令放行" || fail "W4d：得 $rc"
+  rc=0; in32 "git reset --hard" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 1 ] && pass "W4e：bash 3.2 上 reset --hard 被擋" || fail "W4e：得 $rc"
+else
+  # 略過不算通過:不進 PASS / TOTAL,另印一行。沒有這個映像的環境(CI 就是)靠 W5 守。
+  W4_SKIPPED=1
+  echo "  ⏭ W4：略過 6 格（沒有 docker 或沒有釘住的 bash 3.2 映像）——bash 3.2 的實跑沒有驗，改由 W5 的靜態掃描守"
+fi
+
+# W5:不靠 docker 的守衛(複審第 1 輪:CI 沒有 bash 3.2 映像,W4 整段略過時拿掉修正
+#     測試全綠)。檢查本體的非註解行不得有 bash 4 才有的大小寫轉換展開
+#     (`${x,,}` `${x,}` `${x^^}` `${x^}`,含位置參數 `${1,,}`;`${x@L}` / `${x@U}`;
+#     `declare -l` / `-u`)——asp-ng#1928 的洞就是三處 `${k,,}`。
+#     只掃「轉大小寫」這一族:別種 bash 4 語法由上游自己的靜態掃描守
+#     (tests/test_git_guard_bash32.py)。這是樣式比對,不是解析器,換一種沒列到的寫法掃不到。
+BASH4_CASE_RE='(\$\{[A-Za-z_0-9]+(,,?|\^\^?)[^}]*\}|\$\{[A-Za-z_0-9]+@[LlUu]\}|(^|[^A-Za-z_])(declare|local|typeset)[[:space:]]+-[A-Za-z]*[lu]([^A-Za-z]|$))'
+# 先去掉整行註解(檔頭的說明裡就寫著 `${k,,}`),再比對樣式。
+scan_bash4_case() { grep -nvE '^[[:space:]]*#' "$1" | grep -E "$BASH4_CASE_RE" || true; }
+bash4_case=$(scan_bash4_case "$CHECK")
+[ -z "$bash4_case" ] && pass "W5a：檢查本體沒有 bash 4 的大小寫轉換展開" \
+  || fail "W5a：檢查本體有 bash 4 才有的展開（bash 3.2 上是 bad substitution 而整段放行）— $bash4_case"
+# 掃描器自己要抓得到:餵它修前的那一行,必須命中(否則 W5a 的綠沒有意義)。
+w5b_ok=1
+while IFS= read -r probe; do
+  [ -n "$(scan_bash4_case <(printf '%s\n' "$probe"))" ] || { w5b_ok=0; echo "    掃不到:$probe"; }
+done <<'PROBES'
+  local k="${1%%=*}"; k="${k,,}"
+  local k="${1,,}"
+  k="${k^^}"
+  k="${k@L}"
+  declare -l k="$1"
+  local -u k="$1"
+PROBES
+[ "$w5b_ok" -eq 1 ] && pass "W5b：靜態掃描抓得到六種轉大小寫的寫法（含修前的那一行）" || fail "W5b：靜態掃描有抓不到的寫法"
+# 反向:檢查本體裡合法的 bash 3.2 展開不得被誤判(否則 W5a 會假紅)
+w5d_ok=1
+while IFS= read -r probe; do
+  [ -n "$(scan_bash4_case <(printf '%s\n' "$probe"))" ] && { w5d_ok=0; echo "    誤判:$probe"; }
+done <<'PROBES'
+  local k="${1%%=*}" v="${1#*=}"; k="$(_lower "$k")"
+  CMD="${CMD:0:8192}"
+  local a="${x%%,*}" b="${y#^}"
+  local -a parts=()
+  # 註解裡提到 ${k,,} 不算
+PROBES
+[ "$w5d_ok" -eq 1 ] && pass "W5d：靜態掃描不誤判 bash 3.2 的展開" || fail "W5d：靜態掃描誤判了合法的寫法"
+grep -q '_lower()' "$CHECK" && grep -q "LC_ALL=C tr " "$CHECK" \
+  && pass "W5c：轉小寫走 tr（LC_ALL=C）" || fail "W5c：檢查本體裡找不到以 tr 轉小寫的 _lower"
+
 echo ""
 echo "════════════════════════════════"
+[ "${W4_SKIPPED:-0}" -eq 1 ] && echo "略過（不計入下面的格數）：W4 的 6 格"
 echo "Results: ${PASS}/${TOTAL} passed, ${FAIL} failed"
 echo "════════════════════════════════"
 [ "$FAIL" -eq 0 ] && exit 0 || exit 1

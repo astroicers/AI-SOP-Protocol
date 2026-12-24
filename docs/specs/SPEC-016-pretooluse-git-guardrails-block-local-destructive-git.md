@@ -141,6 +141,8 @@ hook 解析 `tool_input.command`，輸出 **方式 A**（FC-002：`exit 0` + JSO
 
 **fail-open**：jq 缺 → defer + WARN（留痕）；stdin 空/無法解析 → defer 靜默（no-op、非 fail-open 事件，同 ship-gate）。**絕不死鎖**。
 
+> **2026-12-23 例外（檢查本體換到 asp-ng v1.1.13 之後）**：上面那句「絕不死鎖」對兩種環境不再成立。檢查本體在 **PATH 裡沒有可用的 `tr`**、或 **bash 低於 3.2** 時回 1，而 hook 把 1 當命中——於是那種環境下**每一道 Bash 指令**都被 deny（fail-closed），理由句仍是「偵測到本地毀滅性操作」，每一道還各寫一筆 `GIT-GUARD` block 遙測。這是刻意的：在一個認不出設定鍵的環境裡靜默放行，正是 asp-ng#1928 那個洞的形狀。逃生口不變（`ASP_GIT_OK=1`）。hook 本身沒有改，所以它說不出「這是環境問題」；真正的原因只在檢查本體的輸出裡（「轉小寫自檢失敗」「需要 bash ≥ 3.2」）。
+
 **hook 自身被改繞過** → Iron Rule A **偵測**（CRITICAL_FILE hash 比對，下次 SessionStart 出 BLOCKER；tamper-evidence 非即時阻擋——同 session 內改 hook 要到下次 SessionStart 才被偵測。ADR-019「看守者的看守者」）。
 
 ### 🕳️ 誠實能力邊界（本 hook 明確**不宣稱**擋得住，B7/ADR-019）
@@ -151,6 +153,9 @@ hook 解析 `tool_input.command`，輸出 **方式 A**（FC-002：`exit 0` + JSO
 - **寫檔再執行**：AI 寫一個含危險 git 的 `.sh` 再 `bash x.sh` → 本 hook 只看單一 Bash command，不追檔內容。
 - **redirect 無空白黏 token（OB-02 修復後獨立審查揭示的既有 tokenizer 邊界）**：`git reset --hard>out.txt`（`>` 無空白緊黏旗標）→ tokenize 得單一 token `--hard>out.txt`，`_arg_has "--hard"` 精確比對失敗 → 漏擋。**有空白形式（`--hard >out.txt`、`--hard 2>/dev/null`）由 `_strip_redirects` 正確剝除、正常擋下**；僅完全無空白黏著這種罕見寫法漏。緩解＝正規寫法皆有空白；徹底修需 tokenizer 在 metachar 邊界二次分段（POC 不納，避免 over-engineering）。
 - **harness 攔截語義（G2 review D5-1 補聲明，對齊 FC-011 unknown #1）**：本 hook 採**方式 A**（`exit 0` + JSON `permissionDecision:deny`，FC-002 官方介面 + ship-gate 生產實證），**不依賴**原生 skill 的 `exit 2` 語義（後者對 harness 的實際效果未一手實證，FC-011 unknown #1）；方式 A 之 deny 若因 harness 版本變動失效，本 hook 退化為無強制力的 no-op（fail-open 家族），不會誤擋。
+
+- **超長指令：只分析前 8192 字**（檢查本體換到 asp-ng v1.1.12 之後；v1.1.13 相同）：指令超過 8192 字時檢查本體截斷後照常分析、印一行警示，**截斷點之後的分段不受檢**。毀滅性那一段整個落在 8192 字之後 → 放行（實測新舊兩版都回 0）。上游 asp-ng 的 PR 1963 要把它改成 fail-closed，合入並發版後要再換一次檢查本體。
+- **hook 逾時即放行**（2026-12-24，PR 140 外部複審查出）：`.claude/settings.json` 沒有替這支 hook 設 `timeout` 或 `onFailure`，適用 Claude Code 的預設——command hook 時限 600 秒，**`PreToolUse` 的 hook 逾時不擋工具呼叫**（FC-016）。檢查本體 v1.1.13 每遇到一個設定鍵 fork 兩次 `tr`（v1.1.12 用 bash 內建，不 fork）：Linux 上 1150 個 `-c a=b` 加 `reset --hard` 由約 1 秒變成 6 到 11 秒；**Git Bash（Windows）上 fork 很貴，100 個 `-c` 要約 47 秒，1630 個 `-c a` 加 `reset --hard`（8166 字，不觸發截斷）要 894 秒**——檢查本體最後有判出命中，但 hook 早已逾時，那道指令照常執行。它今天沒有比上一條（放在 8192 字之後）多給繞過能力；上一條被上游修掉之後，這一條會是剩下的那一條路。修法在上游（Aries-Crew/asp-ng#1993：不要每個設定鍵 fork 外部程式）。要不要替這支 hook 設較短的 `timeout` 加 `onFailure: "block"` 是 hook 設定的決定（#134 記過同一個取捨），本規範不替它決定。
 
 **（以下 5 類由本 session 對抗式 Probe 稽核揪出、實測確認，明列為能力邊界而非隱性缺陷）**
 
